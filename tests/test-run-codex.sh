@@ -1967,6 +1967,56 @@ set -e
 assert_eq "--no-queue-on-lock skips codex queue and exits 1" "1" "$Q_NOQ_RC"
 assert_contains "--no-queue-on-lock prints HINT_THREAD_LOCKED" "HINT_THREAD_LOCKED" "$Q_NOQ_OUT"
 
+# Image-aware queue fallback:
+# Case A: codex queue --help does NOT advertise --image -> must fail closed (never silently drop image)
+Q_IMG_FILE="${TMP_ROOT}/queue_ref.png"
+printf 'PNGDATA' > "$Q_IMG_FILE"
+Q_IMG_ABS="$(cd "$(dirname "$Q_IMG_FILE")" && pwd)/$(basename "$Q_IMG_FILE")"
+rm -f "$Q_ARGS_LOG"
+set +e
+Q_IMG_FAIL_OUT="$(PATH="${Q_BIN}:${PATH}" CODEX_HOME="$Q_HOME" CODEX_QUEUE_POLL_MS=50 "$RUNNER" resume "$Q_WS" --session "sess-queue-1" --prompt "Fix per screenshot" --image "$Q_IMG_FILE" 2>&1)"
+Q_IMG_FAIL_RC=$?
+set -e
+assert_eq "resume with --image fails closed when codex queue lacks --image support" "1" "$Q_IMG_FAIL_RC"
+assert_contains "resume with --image prints HINT_THREAD_LOCKED explaining --image refusal" "does not support --image" "$Q_IMG_FAIL_OUT"
+assert_not_contains "codex queue is NOT invoked when --image is unsupported" "--thread sess-queue-1" "$(cat "$Q_ARGS_LOG" 2>/dev/null || true)"
+
+# Case B: codex queue --help DOES advertise --image -> forwards --image to codex queue and succeeds
+Q_BIN_IMG="${TMP_ROOT}/queue_bin_img"
+mkdir -p "$Q_BIN_IMG"
+sed 's/--resume --thread <THREAD> --message <TEXT>/--resume --thread <THREAD> --message <TEXT> --image <FILE>/' "${Q_BIN}/codex" > "${Q_BIN_IMG}/codex"
+chmod +x "${Q_BIN_IMG}/codex"
+rm -f "$Q_ARGS_LOG"
+Q_IMG_OK_OUT_FILE="${TMP_ROOT}/queue_out/last_img.md"
+Q_IMG_OK_OUT="$(PATH="${Q_BIN_IMG}:${PATH}" CODEX_HOME="$Q_HOME" CODEX_QUEUE_POLL_MS=50 "$RUNNER" resume "$Q_WS" --session "sess-queue-1" --prompt "Fix per screenshot" --image "$Q_IMG_FILE" --output "$Q_IMG_OK_OUT_FILE" 2>&1)"
+Q_IMG_OK_RC=$?
+assert_eq "resume with --image succeeds when codex queue supports --image" "0" "$Q_IMG_OK_RC"
+assert_contains "codex queue receives --image <abs_path>" "--image ${Q_IMG_ABS}" "$(cat "$Q_ARGS_LOG")"
+assert_contains "image-queued reply written to output file" "Queued reply from Desktop!" "$(cat "$Q_IMG_OK_OUT_FILE")"
+
+# Verify server.mjs resolveCodexBinary() falls through empty PATH to standalone Codex install path
+if command -v node >/dev/null 2>&1; then
+  FAKE_STAND_HOME="${TMP_ROOT}/fake_standalone_home"
+  FAKE_STAND_BIN="${FAKE_STAND_HOME}/.codex/packages/standalone/current/bin/codex"
+  mkdir -p "$(dirname "$FAKE_STAND_BIN")"
+  printf '#!/bin/sh\necho ok\n' > "$FAKE_STAND_BIN"
+  chmod +x "$FAKE_STAND_BIN"
+  NODE_BIN_PATH="$(command -v node)"
+  RESOLVE_OUT="$(HOME="$FAKE_STAND_HOME" PATH="/nonexistent_empty_path_xyz" CODEX_BIN="" "$NODE_BIN_PATH" - "${REPO_ROOT}/plugin/sidecars/codex-console/server.mjs" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const start = src.indexOf("function resolveCodexBinary()");
+const end = src.indexOf("function queryCodexQuotaLive");
+const fn = new Function("fs", "path", "os", src.slice(start, end) + "\nreturn resolveCodexBinary;");
+console.log(fn(fs, path, os)());
+NODE
+  )"
+  # On hosts where /opt/homebrew/bin/codex or /Applications/ChatGPT.app/... exists, resolveCodexBinary returns a real existing file (never bare "codex")
+  assert_eq "resolveCodexBinary returns an existing absolute path when PATH lacks codex" "1" "$( [[ "$RESOLVE_OUT" != "codex" && -f "$RESOLVE_OUT" ]] && echo 1 || echo 0 )"
+fi
+
 if command -v node >/dev/null 2>&1; then
   printf 'hello new\nsecond line\n' > "${PERF_WS}/new_file.txt"
   DIFF_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"

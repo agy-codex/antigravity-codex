@@ -107,6 +107,17 @@ $codexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".co
 $configFile = Join-Path $codexDir "config.toml"
 $cacheFile = Join-Path $codexDir "models_cache.json"
 
+# Append common global npm and standalone Codex CLI bin paths upfront so doctor and all subcommands share one lookup rule
+$fallbackBins = @()
+if ($env:APPDATA) { $fallbackBins += (Join-Path $env:APPDATA "npm") }
+if ($env:LOCALAPPDATA) { $fallbackBins += (Join-Path $env:LOCALAPPDATA "Programs\OpenAI\Codex\bin") }
+if ($HOME) { $fallbackBins += (Join-Path $HOME ".codex\packages\standalone\current\bin") }
+foreach ($fb in $fallbackBins) {
+  if ($fb -and (Test-Path -LiteralPath $fb -PathType Container) -and ($env:Path -notlike "*$fb*")) {
+    $env:Path = "$env:Path;$fb"
+  }
+}
+
 # Read ONLY top-level string keys (stops at the first [section] header)
 function Get-TomlTopLevelString([string]$Key, [string]$Path) {
   if (-not (Test-Path -LiteralPath $Path)) { return "" }
@@ -1307,17 +1318,6 @@ if ($Tier -eq "fast") { $Tier = "priority" }
 $isolate = (-not $NoIsolate) -and ($env:CODEX_ISOLATE -ne "0")
 $verbose = $VerboseOutput -or ($env:CODEX_VERBOSE -eq "1")
 
-# Append common global npm and standalone Codex CLI bin paths as fallback in non-interactive shells
-$fallbackBins = @()
-if ($env:APPDATA) { $fallbackBins += (Join-Path $env:APPDATA "npm") }
-if ($env:LOCALAPPDATA) { $fallbackBins += (Join-Path $env:LOCALAPPDATA "Programs\OpenAI\Codex\bin") }
-if ($HOME) { $fallbackBins += (Join-Path $HOME ".codex\packages\standalone\current\bin") }
-foreach ($fb in $fallbackBins) {
-  if ($fb -and (Test-Path -LiteralPath $fb -PathType Container) -and ($env:Path -notlike "*$fb*")) {
-    $env:Path = "$env:Path;$fb"
-  }
-}
-
 $imageFlags = @()
 foreach ($img in $Image) {
   if ([string]::IsNullOrWhiteSpace($img)) { continue }
@@ -1866,24 +1866,30 @@ try {
             $ErrorActionPreference = $prevEapQ
           }
           if (($qHelp -match "--thread") -and ($qHelp -match "--message")) {
-            $qHasResume = ($qHelp -match "--resume")
-            $rolloutPath = ""
-            $sessRoot = Join-Path $codexDir "sessions"
-            if (Test-Path -LiteralPath $sessRoot) {
-              $found = Get-ChildItem -LiteralPath $sessRoot -Recurse -File -Filter "*$Session*.jsonl" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-              if ($found) { $rolloutPath = $found.FullName }
-            }
-            $baseOffset = 0L
-            if ($rolloutPath -and (Test-Path -LiteralPath $rolloutPath)) {
-              $baseOffset = (Get-Item -LiteralPath $rolloutPath).Length
-            }
-            $queueNonce = ([guid]::NewGuid().ToString("N")).Substring(0, 8)
-            $queueTag = "[agy-q:$queueNonce]"
-            $trimmedPrompt = $stdinContent.Trim()
-            $queuedMessage = if ($trimmedPrompt) { "$trimmedPrompt`n`n$queueTag" } else { $queueTag }
-            $qArgs = @("queue")
-            if ($qHasResume) { $qArgs += "--resume" }
-            $qArgs += @("--thread", $Session, "-C", $WorkspaceDir, "--message", $queuedMessage)
+            $qHasImage = ($qHelp -match "--image")
+            if (($imageFlags.Count -gt 0) -and (-not $qHasImage)) {
+              [Console]::Error.WriteLine("==> [Codex Engineer] 'codex queue' does not support --image attachments; refusing to silently drop image(s).")
+              [Console]::Error.WriteLine("HINT_THREAD_LOCKED: Thread is locked by Codex Desktop App ('already has an active writer') and 'codex queue' does not support --image attachments (refused to silently drop image(s)). Ask the user to switch threads in Codex Desktop, confirm quitting Codex App (-QuitAppOnLock), or fall back to 'fork'.")
+            } else {
+              $qHasResume = ($qHelp -match "--resume")
+              $rolloutPath = ""
+              $sessRoot = Join-Path $codexDir "sessions"
+              if (Test-Path -LiteralPath $sessRoot) {
+                $found = Get-ChildItem -LiteralPath $sessRoot -Recurse -File -Filter "*$Session*.jsonl" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+                if ($found) { $rolloutPath = $found.FullName }
+              }
+              $baseOffset = 0L
+              if ($rolloutPath -and (Test-Path -LiteralPath $rolloutPath)) {
+                $baseOffset = (Get-Item -LiteralPath $rolloutPath).Length
+              }
+              $queueNonce = ([guid]::NewGuid().ToString("N")).Substring(0, 8)
+              $queueTag = "[agy-q:$queueNonce]"
+              $trimmedPrompt = $stdinContent.Trim()
+              $queuedMessage = if ($trimmedPrompt) { "$trimmedPrompt`n`n$queueTag" } else { $queueTag }
+              $qArgs = @("queue")
+              if ($qHasResume) { $qArgs += "--resume" }
+              $qArgs += @("--thread", $Session, "-C", $WorkspaceDir, "--message", $queuedMessage)
+              if ($imageFlags.Count -gt 0) { $qArgs += $imageFlags }
             $qRc = 1
             try {
               $prevEapQ2 = $ErrorActionPreference
@@ -2011,6 +2017,7 @@ try {
                 [Console]::Error.WriteLine("==> [Codex Engineer] codex queue failed ($qRc): $qOut")
               }
               [Console]::Error.WriteLine("HINT_THREAD_LOCKED: Thread is locked by Codex Desktop App ('already has an active writer') and 'codex queue' failed. Ask the user to switch threads in Codex Desktop, confirm quitting Codex App (-QuitAppOnLock), or fall back to 'fork'.")
+            }
             }
           } else {
             [Console]::Error.WriteLine("HINT_THREAD_LOCKED: Thread is locked by Codex Desktop App ('already has an active writer'). Ask the user to switch threads in Codex Desktop, confirm quitting Codex App (-QuitAppOnLock), or fall back to 'fork'.")

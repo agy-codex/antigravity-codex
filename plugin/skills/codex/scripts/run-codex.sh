@@ -2463,6 +2463,26 @@ queue_and_wait_for_thread() {
   if printf '%s' "$q_help" | grep -q -- '--resume'; then
     has_resume="1"
   fi
+  local has_queue_image="0"
+  if printf '%s' "$q_help" | grep -q -- '--image'; then
+    has_queue_image="1"
+  fi
+  local img_paths_nl=""
+  if [[ ${#IMAGE_FLAGS[@]} -gt 0 ]]; then
+    if [[ "$has_queue_image" != "1" ]]; then
+      echo "==> [Codex Engineer] 'codex queue' does not support --image attachments; refusing to silently drop image(s)." >&2
+      return 4
+    fi
+    local _idx=0
+    while [[ $_idx -lt ${#IMAGE_FLAGS[@]} ]]; do
+      if [[ "${IMAGE_FLAGS[$_idx]}" == "--image" ]] && [[ $((_idx + 1)) -lt ${#IMAGE_FLAGS[@]} ]]; then
+        img_paths_nl="${img_paths_nl}${IMAGE_FLAGS[$((_idx + 1))]}"$'\n'
+        _idx=$((_idx + 2))
+      else
+        _idx=$((_idx + 1))
+      fi
+    done
+  fi
   local py_bin=""
   py_bin="$(find_python 2>/dev/null || true)"
   if [[ -z "$py_bin" ]]; then
@@ -2470,7 +2490,7 @@ queue_and_wait_for_thread() {
   fi
   local timeout_s="${CODEX_QUEUE_TIMEOUT_S:-600}"
   local poll_ms="${CODEX_QUEUE_POLL_MS:-800}"
-  "$py_bin" - "$CODEX_DIR" "$sid" "$ws" "$in_file" "$out_file" "$ev_file" "$lg_file" "$has_resume" "$timeout_s" "$poll_ms" <<'PY'
+  CODEX_QUEUE_IMAGES="$img_paths_nl" "$py_bin" - "$CODEX_DIR" "$sid" "$ws" "$in_file" "$out_file" "$ev_file" "$lg_file" "$has_resume" "$timeout_s" "$poll_ms" <<'PY'
 import glob, json, os, secrets, sqlite3, subprocess, sys, time
 
 codex_dir, sid, ws, in_file, out_file, ev_file, lg_file, has_resume, timeout_s_raw, poll_ms_raw = sys.argv[1:11]
@@ -2537,6 +2557,10 @@ cmd = ["codex", "queue"]
 if has_resume == "1":
     cmd.append("--resume")
 cmd.extend(["--thread", sid, "-C", ws, "--message", queued_message])
+for _img in (os.environ.get("CODEX_QUEUE_IMAGES") or "").splitlines():
+    _img = _img.strip()
+    if _img:
+        cmd.extend(["--image", _img])
 
 proc = subprocess.run(cmd, cwd=ws, capture_output=True, text=True)
 if proc.returncode != 0:
@@ -2697,6 +2721,8 @@ run_codex_cmd() {
           elif [[ "$q_rc" -eq 124 ]] || [[ "$q_rc" -eq 130 ]]; then
             exit_code="$q_rc"
             break
+          elif [[ "$q_rc" -eq 4 ]]; then
+            echo "HINT_THREAD_LOCKED: Thread is locked by Codex Desktop App ('already has an active writer') and 'codex queue' does not support --image attachments (refused to silently drop image(s)). Ask the user to switch threads in Codex Desktop, confirm quitting Codex App (--quit-app-on-lock), or fall back to 'fork'." >&2
           else
             echo "HINT_THREAD_LOCKED: Thread is locked by Codex Desktop App ('already has an active writer') and 'codex queue' was unavailable or failed. Ask the user to switch threads in Codex Desktop, confirm quitting Codex App (--quit-app-on-lock), or fall back to 'fork'." >&2
           fi

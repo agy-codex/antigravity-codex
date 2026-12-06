@@ -295,22 +295,8 @@ function refreshCodexAuthInBackground() {
   authCheckInFlight = true;
   (async () => {
     try {
-      const extraPaths = [
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-        path.join(os.homedir(), ".codex", "packages", "standalone", "current", "bin", process.platform === "win32" ? "codex.exe" : "codex"),
-        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex.exe") : "",
-        "/opt/homebrew/bin/codex",
-        "/usr/local/bin/codex",
-      ].filter(Boolean);
-      let res = await execAsync("codex", ["login", "status"]);
-      if (!res.ok && !res.stdout && !res.stderr) {
-        for (const p of extraPaths) {
-          if (fs.existsSync(p)) {
-            res = await execAsync(p, ["login", "status"]);
-            break;
-          }
-        }
-      }
+      const codexBin = resolveCodexBinary();
+      const res = await execAsync(codexBin, ["login", "status"]);
       const combined = [res.stdout, res.stderr].filter(Boolean).join(" ").trim();
       const loggedIn = res.ok && /logged in/i.test(combined);
       cachedAuth = {
@@ -1165,18 +1151,35 @@ function readQuotaFromLatestRollout() {
 }
 
 function resolveCodexBinary() {
-  const candidates = [
-    process.env.CODEX_BIN,
-    "codex",
+  if (process.env.CODEX_BIN) {
+    return process.env.CODEX_BIN;
+  }
+  const pathEnv = process.env.PATH || "";
+  const sep = process.platform === "win32" ? ";" : ":";
+  const exeNames = process.platform === "win32" ? ["codex.exe", "codex.cmd", "codex.bat", "codex"] : ["codex"];
+  for (const dir of pathEnv.split(sep)) {
+    if (!dir) continue;
+    for (const name of exeNames) {
+      const full = path.join(dir, name);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      } catch {}
+    }
+  }
+  const fallbacks = [
     "/opt/homebrew/bin/codex",
     "/usr/local/bin/codex",
+    path.join(os.homedir(), ".npm-global", "bin", process.platform === "win32" ? "codex.cmd" : "codex"),
     path.join(os.homedir(), ".codex", "packages", "standalone", "current", "bin", process.platform === "win32" ? "codex.exe" : "codex"),
     process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex.exe") : "",
+    process.env.APPDATA ? path.join(process.env.APPDATA, "npm", "codex.cmd") : "",
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
     "/Applications/Codex.app/Contents/Resources/codex",
   ].filter(Boolean);
-  for (const c of candidates) {
-    if (c === "codex" || fs.existsSync(c)) return c;
+  for (const c of fallbacks) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {}
   }
   return "codex";
 }
