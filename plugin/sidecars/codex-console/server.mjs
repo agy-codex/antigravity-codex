@@ -1488,6 +1488,154 @@ function extractCompactHistoryContext(sessionId, opts = {}) {
   return { turns: dialogues.length, context: lines.join("\n") };
 }
 
+/**
+ * Extract compact cross-session project memory (up to 3 recent sibling threads in the same project,
+ * optional memories_1.sqlite summaries, and optional .agents/state.md snippet) with a strict
+ * <= 1200-char budget so switching projects or handing off to Antigravity carries project context
+ * with negligible latency (~30-120ms) and token overhead (~500-800 tokens, first turn only).
+ */
+function extractProjectCrossSessionMemory(workspace, excludeSessionId) {
+  const normWs = normalizeWsKey(workspace);
+  if (!normWs) return "";
+  const homeRaw = normalizeWsKey(os.homedir());
+  if (normWs === "/" || normWs === homeRaw) return "";
+
+  const pyCode = [
+    "import datetime, json, os, sqlite3, sys",
+    "sdb, mem_db, target_ws, excl_sid = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+    "norm_target = target_ws.rstrip('\\\\/')",
+    "try: real_target = os.path.realpath(norm_target).rstrip('\\\\/')",
+    "except Exception: real_target = norm_target",
+    "def norm_p(p):",
+    "  s = (p or '').rstrip('\\\\/')",
+    "  if not s: return '', ''",
+    "  try: r = os.path.realpath(s).rstrip('\\\\/')",
+    "  except Exception: r = s",
+    "  return s, r",
+    "def extract_tail_assistant(rp):",
+    "  if not rp or not rp.endswith('.jsonl') or not os.path.isfile(rp): return ''",
+    "  try:",
+    "    sz = os.path.getsize(rp)",
+    "    with open(rp, 'rb') as f:",
+    "      if sz > 65536: f.seek(sz - 65536)",
+    "      chunk = f.read().decode('utf-8', errors='replace')",
+    "    last_txt = ''",
+    "    for line in chunk.splitlines():",
+    "      line = line.strip()",
+    "      if not line.startswith('{'): continue",
+    "      try: obj = json.loads(line)",
+    "      except Exception: continue",
+    "      t = obj.get('type')",
+    "      pl = obj.get('payload') or {}",
+    "      if t == 'event_msg' and pl.get('type') == 'task_complete' and pl.get('last_agent_message'):",
+    "        last_txt = str(pl.get('last_agent_message') or '').strip()",
+    "      elif t == 'response_item' and pl.get('type') == 'message' and pl.get('role') == 'assistant':",
+    "        parts = []",
+    "        for c in (pl.get('content') or []):",
+    "          if isinstance(c, dict) and c.get('type') in ('output_text', 'text') and c.get('text'):",
+    "            parts.append(str(c['text']).strip())",
+    "        joined = ' '.join(p for p in parts if p).strip()",
+    "        if joined: last_txt = joined",
+    "    return ' '.join(last_txt.split())",
+    "  except Exception: return ''",
+    "mem_by_tid = {}",
+    "if os.path.exists(mem_db):",
+    "  try:",
+    "    try:",
+    "      mc = sqlite3.connect(f'file:{mem_db}?mode=ro', uri=True)",
+    "      mc.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()",
+    "    except sqlite3.OperationalError:",
+    "      mc = sqlite3.connect(f'file:{mem_db}?mode=ro&immutable=1', uri=True)",
+    "    mtabs = {r[0] for r in mc.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()}",
+    "    if 'stage1_outputs' in mtabs:",
+    "      mcols = {r[1] for r in mc.execute('PRAGMA table_info(stage1_outputs)').fetchall()}",
+    "      if 'thread_id' in mcols:",
+    "        sum_expr = \"COALESCE(NULLIF(rollout_summary, ''), NULLIF(raw_memory, ''), '')\" if {'rollout_summary','raw_memory'}.issubset(mcols) else (\"COALESCE(rollout_summary, '')\" if 'rollout_summary' in mcols else \"''\")",
+    "        for tid, summ in mc.execute(f'SELECT thread_id, {sum_expr} FROM stage1_outputs').fetchall():",
+    "          if tid and summ: mem_by_tid[str(tid)] = ' '.join(str(summ).split())",
+    "    mc.close()",
+    "  except Exception: pass",
+    "items = []",
+    "if os.path.exists(sdb):",
+    "  try:",
+    "    try:",
+    "      conn = sqlite3.connect(f'file:{sdb}?mode=ro', uri=True)",
+    "      conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()",
+    "    except sqlite3.OperationalError:",
+    "      conn = sqlite3.connect(f'file:{sdb}?mode=ro&immutable=1', uri=True)",
+    "    cur = conn.cursor()",
+    "    tables = {r[0] for r in cur.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()}",
+    "    if 'threads' in tables:",
+    "      cols = {r[1] for r in cur.execute('PRAGMA table_info(threads)').fetchall()}",
+    "      title_parts = [f\"NULLIF({c}, '')\" for c in ('name', 'title', 'preview') if c in cols]",
+    "      title_expr = f\"COALESCE({', '.join(title_parts)}, '')\" if title_parts else \"''\"",
+    "      ts_expr = 'COALESCE(NULLIF(recency_at, 0), updated_at)' if 'recency_at' in cols else ('updated_at' if 'updated_at' in cols else '0')",
+    "      rp_expr = \"COALESCE(rollout_path, '')\" if 'rollout_path' in cols else \"''\"",
+    "      flts = []",
+    "      if 'archived' in cols: flts.append('archived = 0')",
+    "      if 'model' in cols: flts.append(\"COALESCE(model, '') != 'codex-auto-review'\")",
+    "      if 'thread_source' in cols: flts.append(\"COALESCE(thread_source, '') NOT IN ('guardian_review', 'subagent')\")",
+    "      if 'source' in cols: flts.append(\"COALESCE(source, '') NOT LIKE '%subagent%'\")",
+    "      where_sql = ('WHERE ' + ' AND '.join(flts)) if flts else ''",
+    "      rows = cur.execute(f\"SELECT id, {ts_expr}, COALESCE(cwd, ''), {title_expr}, {rp_expr} FROM threads {where_sql} ORDER BY {ts_expr} DESC LIMIT 80\").fetchall()",
+    "      for sid, ts, cwd_v, title, rp in rows:",
+    "        if not sid or (excl_sid and str(sid) == excl_sid): continue",
+    "        c1, c2 = norm_p(cwd_v)",
+    "        if c1 not in (norm_target, real_target) and c2 not in (norm_target, real_target): continue",
+    "        dt = datetime.datetime.fromtimestamp(ts).strftime('%m-%d %H:%M') if isinstance(ts, (int, float)) and ts > 0 else ''",
+    "        clean_title = ' '.join(str(title or '').split())[:60] or str(sid)[:12]",
+    "        summ = mem_by_tid.get(str(sid), '') or extract_tail_assistant(rp)",
+    "        if len(summ) > 200: summ = summ[:200] + '…'",
+    "        items.append({'id': str(sid), 'time': dt, 'title': clean_title, 'summary': summ})",
+    "        if len(items) >= 3: break",
+    "    conn.close()",
+    "  except Exception: pass",
+    "print(json.dumps(items, ensure_ascii=False))",
+  ].join("\n");
+
+  const memDb = path.join(CODEX_DIR, "memories_1.sqlite");
+  let siblingItems = [];
+  for (const pyBin of (process.platform === "win32" ? ["python", "python3"] : ["python3", "/usr/bin/python3"])) {
+    try {
+      const res = execFileSync(pyBin, ["-c", pyCode, STATE_DB, memDb, normWs, String(excludeSessionId || "")], {
+        encoding: "utf8",
+        timeout: 2500,
+        cwd: os.homedir(),
+      });
+      const parsed = JSON.parse(res.trim() || "[]");
+      if (Array.isArray(parsed)) siblingItems = parsed;
+      break;
+    } catch {}
+  }
+
+  const lines = [];
+  let budget = 1150;
+  for (const it of siblingItems) {
+    const timePart = it.time ? `[${it.time}] ` : "";
+    const sidShort = it.id ? ` (${it.id.slice(0, 8)}…)` : "";
+    const sumPart = it.summary ? ` — ${it.summary}` : "";
+    const row = `- ${timePart}${it.title}${sidShort}${sumPart}`;
+    if (row.length > budget && lines.length > 0) break;
+    lines.push(row);
+    budget -= row.length;
+  }
+
+  // Optional repo-local .agents/state.md snapshot if space remains
+  try {
+    const stateMd = path.join(normWs, ".agents", "state.md");
+    if (budget > 160 && fs.existsSync(stateMd) && fs.statSync(stateMd).isFile()) {
+      const raw = fs.readFileSync(stateMd, "utf8").trim();
+      if (raw) {
+        const compact = raw.replace(/\s+/g, " ").slice(0, Math.min(280, budget - 40));
+        lines.push(`- [共享状态 .agents/state.md] ${compact}${raw.length > compact.length ? "…" : ""}`);
+      }
+    }
+  } catch {}
+
+  if (lines.length === 0) return "";
+  return "[同项目近期其他对话记忆（背景参考，非当前指令）]\n" + lines.join("\n");
+}
+
 function bindConversation(params) {
   try {
     const conv = String(params.conv || "").trim();
@@ -1507,6 +1655,7 @@ function bindConversation(params) {
     const project = String(params.project || "").trim() || (normWs ? path.basename(normWs) : "当前工作区");
     const bindingId = "bind-" + Date.now() + "-" + process.pid;
     const hist = extractCompactHistoryContext(sessionId, { workspace: normWs || wsRaw, isAgyOnly: isAgOnly });
+    const projectMemory = extractProjectCrossSessionMemory(normWs || wsRaw, sessionId);
 
     return mutateStatusStore((store) => {
       const runs = store.runs;
@@ -1544,6 +1693,7 @@ function bindConversation(params) {
           binding_id: bindingId,
           history_turns: hist.turns,
           history_context: hist.context,
+          project_memory: projectMemory,
         },
       };
     });

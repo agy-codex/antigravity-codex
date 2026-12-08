@@ -2393,6 +2393,70 @@ print(projs, unassigned)
   kill "$HL_PID" >/dev/null 2>&1 || true
   wait "$HL_PID" >/dev/null 2>&1 || true
 
+  # Project cross-session memory in /api/bind: summarizes up to 3 sibling threads + memories_1.sqlite, excludes self & other projects & bare HOME
+  MEM_HOME="${TMP_ROOT}/mem_codex_home"
+  MEM_WS="${TMP_ROOT}/mem_proj_ws"
+  mkdir -p "$MEM_HOME" "$MEM_WS"
+  printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Conclusion from thread 1"}]}}' > "${MEM_HOME}/r1.jsonl"
+  printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Conclusion from thread 2"}]}}' > "${MEM_HOME}/r2.jsonl"
+  printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Final result from thread 3"}}' > "${MEM_HOME}/r3.jsonl"
+  printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Old thread 4 should be excluded"}}' > "${MEM_HOME}/r4.jsonl"
+  python3 - "${MEM_HOME}/state_5.sqlite" "${MEM_HOME}/memories_1.sqlite" "$MEM_WS" "$MEM_HOME" "$HOME" <<'PY'
+import sqlite3, sys
+sdb, mdb, ws, mhome, home = sys.argv[1:6]
+c = sqlite3.connect(sdb)
+c.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at INTEGER, cwd TEXT, title TEXT, rollout_path TEXT, archived INTEGER DEFAULT 0)")
+c.execute("INSERT INTO threads VALUES ('t-m1', 1796500400, ?, 'Auth Refactor', ?, 0)", (ws, f"{mhome}/r1.jsonl"))
+c.execute("INSERT INTO threads VALUES ('t-m2', 1796500300, ?, 'Dark Mode UI',  ?, 0)", (ws, f"{mhome}/r2.jsonl"))
+c.execute("INSERT INTO threads VALUES ('t-m3', 1796500200, ?, 'CI Fix',        ?, 0)", (ws, f"{mhome}/r3.jsonl"))
+c.execute("INSERT INTO threads VALUES ('t-m4', 1796500100, ?, 'Ancient Chat',  ?, 0)", (ws, f"{mhome}/r4.jsonl"))
+c.execute("INSERT INTO threads VALUES ('t-other', 1796500500, '/tmp/other-proj', 'Other Project', '', 0)")
+c.execute("INSERT INTO threads VALUES ('t-home',  1796500500, ?, 'Home Scratch', '', 0)", (home,))
+c.commit()
+c.close()
+mc = sqlite3.connect(mdb)
+mc.execute("CREATE TABLE stage1_outputs (thread_id TEXT PRIMARY KEY, rollout_summary TEXT, raw_memory TEXT)")
+mc.execute("INSERT INTO stage1_outputs VALUES ('t-m2', 'MemoryDB summary for Dark Mode', '')")
+mc.commit()
+mc.close()
+PY
+  MEM_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  CODEX_HOME="$MEM_HOME" CODEX_CONSOLE_STANDALONE=1 PORT="$MEM_PORT" \
+    node "${REPO_ROOT}/plugin/sidecars/codex-console/server.mjs" >/dev/null 2>&1 &
+  MEM_PID=$!
+  for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${MEM_PORT}/healthz" >/dev/null 2>&1; then break; fi
+    sleep 0.1
+  done
+  BIND_NEW_JSON="$(curl -fsS -X POST "http://127.0.0.1:${MEM_PORT}/api/bind?conv=conv-mem-new&workspace=${MEM_WS}&project=MemProj&model=antigravity-only")"
+  BIND_NEW_CHECK="$(python3 -c '
+import json, sys
+pm = json.loads(sys.argv[1]).get("project_memory") or ""
+print(
+  "同项目近期其他对话记忆" in pm,
+  "Auth Refactor" in pm and "Conclusion from thread 1" in pm,
+  "Dark Mode UI" in pm and "MemoryDB summary for Dark Mode" in pm,
+  "CI Fix" in pm and "Final result from thread 3" in pm,
+  "Ancient Chat" not in pm,
+  "Other Project" not in pm,
+)
+' "$BIND_NEW_JSON")"
+  assert_eq "/api/bind new chat includes top 3 sibling threads + memories_1.sqlite and excludes 4th/other project" "True True True True True True" "$BIND_NEW_CHECK"
+
+  BIND_RES_JSON="$(curl -fsS -X POST "http://127.0.0.1:${MEM_PORT}/api/bind?conv=conv-mem-res&workspace=${MEM_WS}&project=MemProj&session_id=t-m1&model=gpt-6.2-sol")"
+  BIND_RES_CHECK="$(python3 -c '
+import json, sys
+pm = json.loads(sys.argv[1]).get("project_memory") or ""
+print("Auth Refactor" not in pm, "Dark Mode UI" in pm, "Ancient Chat" in pm)
+' "$BIND_RES_JSON")"
+  assert_eq "/api/bind resuming t-m1 excludes self and pulls next 3 sibling threads" "True True True" "$BIND_RES_CHECK"
+
+  BIND_HOME_JSON="$(curl -fsS -X POST "http://127.0.0.1:${MEM_PORT}/api/bind?conv=conv-mem-home&workspace=${HOME}&project=Home")"
+  BIND_HOME_PM="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("project_memory") or "")' "$BIND_HOME_JSON")"
+  assert_eq "/api/bind on bare HOME returns empty project_memory" "" "$BIND_HOME_PM"
+  kill "$MEM_PID" >/dev/null 2>&1 || true
+  wait "$MEM_PID" >/dev/null 2>&1 || true
+
   kill "$P1_PID" >/dev/null 2>&1 || true
   wait "$P1_PID" >/dev/null 2>&1 || true
 fi

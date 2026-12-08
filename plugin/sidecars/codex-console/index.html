@@ -3119,6 +3119,9 @@
         if (syncedPayload.history_context) {
           msg += "\n\n[最近历史对话上下文（共 " + (syncedPayload.history_turns || 0) + " 条，右侧控制台已完整加载）]\n" + syncedPayload.history_context;
         }
+        if (syncedPayload.project_memory) {
+          msg += "\n\n" + syncedPayload.project_memory;
+        }
       }
       sendToChat(applyBtnEl, msg);
     })();
