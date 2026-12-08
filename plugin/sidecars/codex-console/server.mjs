@@ -1292,17 +1292,53 @@ async function buildPayload(req) {
   };
 }
 
-function hasRunningChildTask(runs, targetKey, targetEntry) {
+function resolveEntryPid(key, entry) {
+  if (entry && typeof entry === "object") {
+    const rp = Number(entry.runner_pid || 0);
+    if (Number.isInteger(rp) && rp > 1) return rp;
+  }
+  const k = String(key || "");
+  if (k.startsWith("run-")) {
+    const idx = k.lastIndexOf("-");
+    if (idx > 3) {
+      const tail = k.slice(idx + 1);
+      if (/^\d+$/.test(tail)) {
+        const rp = Number(tail);
+        if (Number.isInteger(rp) && rp > 1) return rp;
+      }
+    }
+  }
+  return 0;
+}
+
+function isEntryActivelyRunning(key, entry, now) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.status !== "running" && entry.status !== "stopping") return false;
+  const pid = resolveEntryPid(key, entry);
+  if (pid > 1 && pid !== process.pid && !isProcessAlive(pid)) {
+    entry.status = "cancelled";
+    entry.runner_pid = null;
+    entry.finished_at = now;
+    entry.updated_at = now;
+    return false;
+  }
+  return true;
+}
+
+function hasRunningChildTask(runs, targetKey, targetEntry, now = Math.floor(Date.now() / 1000)) {
   const targetWs = targetEntry ? normalizeWsKey(targetEntry.ws_key || targetEntry.workspace) : "";
   const targetSid = targetEntry ? String(targetEntry.session_id || "").trim() : "";
   for (const [k, v] of Object.entries(runs || {})) {
-    if (k === targetKey || !v || typeof v !== "object" || v.status !== "running") continue;
+    if (k === targetKey || !v || typeof v !== "object" || (v.status !== "running" && v.status !== "stopping")) continue;
     const vConv = String(v.conv_id || "").trim();
-    if (vConv && vConv === targetKey) return true;
-    if (!vConv && targetSid && String(v.session_id || "").trim() === targetSid) {
+    let matched = false;
+    if (vConv && vConv === targetKey) {
+      matched = true;
+    } else if (!vConv && targetSid && String(v.session_id || "").trim() === targetSid) {
       const vWs = normalizeWsKey(v.ws_key || v.workspace);
-      if (!targetWs || !vWs || vWs === targetWs) return true;
+      if (!targetWs || !vWs || vWs === targetWs) matched = true;
     }
+    if (matched && isEntryActivelyRunning(k, v, now)) return true;
   }
   return false;
 }
@@ -1318,7 +1354,7 @@ function markWorkspaceExited(targetKey, requestedWs) {
 
       if (normKey) {
         if (runs[normKey] && typeof runs[normKey] === "object") {
-          if (runs[normKey].status === "running" || runs[normKey].status === "stopping" || hasRunningChildTask(runs, normKey, runs[normKey])) {
+          if (isEntryActivelyRunning(normKey, runs[normKey], now) || hasRunningChildTask(runs, normKey, runs[normKey], now)) {
             return { save: false, result: { ok: false, running: true, error: "Task is still running" } };
           }
           runs[normKey].status = "exited";
@@ -1326,16 +1362,16 @@ function markWorkspaceExited(targetKey, requestedWs) {
           runs[normKey].finished_at = now;
           mutated = true;
         } else {
-          const orphanChildren = Object.values(runs).filter((v) => v && typeof v === "object" && v.conv_id === normKey);
+          const orphanChildren = Object.entries(runs).filter(([, v]) => v && typeof v === "object" && v.conv_id === normKey);
           if (orphanChildren.length > 0) {
-            if (orphanChildren.some((v) => v.status === "running" || v.status === "stopping")) {
+            if (orphanChildren.some(([ck, cv]) => isEntryActivelyRunning(ck, cv, now))) {
               return { save: false, result: { ok: false, running: true, error: "Task is still running" } };
             }
             runs[normKey] = {
               run_id: normKey,
               status: "exited",
-              workspace: orphanChildren[0].workspace || "",
-              ws_key: orphanChildren[0].ws_key || "",
+              workspace: orphanChildren[0][1].workspace || "",
+              ws_key: orphanChildren[0][1].ws_key || "",
               updated_at: now,
               finished_at: now,
             };
@@ -1351,7 +1387,7 @@ function markWorkspaceExited(targetKey, requestedWs) {
           if (!entry || typeof entry !== "object") continue;
           const eWs = entry.ws_key ? normalizeWsKey(entry.ws_key) : normalizeWsKey(entry.workspace);
           if (eWs === normWs) {
-            if (entry.status === "running" || entry.status === "stopping" || hasRunningChildTask(runs, k, entry)) {
+            if (isEntryActivelyRunning(k, entry, now) || hasRunningChildTask(runs, k, entry, now)) {
               foundRunning = true;
             } else {
               entry.status = "exited";
@@ -1659,11 +1695,11 @@ function bindConversation(params) {
 
     return mutateStatusStore((store) => {
       const runs = store.runs;
+      const now = Math.floor(Date.now() / 1000);
       const existing = runs[targetKey];
-      if (existing && typeof existing === "object" && (existing.status === "running" || existing.status === "stopping" || hasRunningChildTask(runs, targetKey, existing))) {
+      if (existing && typeof existing === "object" && (isEntryActivelyRunning(targetKey, existing, now) || hasRunningChildTask(runs, targetKey, existing, now))) {
         return { save: false, result: { ok: false, running: true, error: "Task is still running" } };
       }
-      const now = Math.floor(Date.now() / 1000);
       runs[targetKey] = {
         status: "ready",
         mode: sessionId ? "resume" : "locked",
@@ -1785,7 +1821,10 @@ function isProcessAlive(pid) {
 
 function verifyRunnerProcessIdentity(pid) {
   if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
-    return { ok: false, reason: "缺少有效运行进程 PID，无法安全中止。" };
+    return { ok: false, dead: false, reason: "缺少有效运行进程 PID，无法安全中止。" };
+  }
+  if (!isProcessAlive(pid)) {
+    return { ok: false, dead: true, reason: "原进程已退出，已清理残留运行状态。" };
   }
   if (process.platform === "win32") {
     let cmdline = "";
@@ -1794,24 +1833,24 @@ function verifyRunnerProcessIdentity(pid) {
       cmdline = execFileSync("powershell", ["-NoProfile", "-Command", psQuery], { encoding: "utf8", timeout: 2500 }).trim();
     } catch {}
     if (!cmdline) {
-      return { ok: false, reason: "目标进程已退出或无法读取命令行，拒绝伪造中止状态。" };
+      return { ok: false, dead: false, reason: "无法读取目标进程命令行，拒绝伪造中止状态。" };
     }
     if (!/run-codex|codex/i.test(cmdline)) {
-      return { ok: false, reason: "目标 PID 已不属于 Codex 执行器，已拒绝终止无关进程。" };
+      return { ok: false, dead: false, reason: "目标 PID 已不属于 Codex 执行器，已拒绝终止无关进程。" };
     }
-    return { ok: true, cmdline };
+    return { ok: true, dead: false, cmdline };
   }
   let cmdline = "";
   try {
     cmdline = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 1500 }).trim();
   } catch {}
   if (!cmdline) {
-    return { ok: false, reason: "目标进程已退出或不存在，无法中止。" };
+    return { ok: false, dead: false, reason: "无法读取目标进程命令行，拒绝伪造中止状态。" };
   }
   if (!/run-codex|codex/i.test(cmdline)) {
-    return { ok: false, reason: "目标 PID 已不属于 Codex 执行器，已拒绝终止无关进程。" };
+    return { ok: false, dead: false, reason: "目标 PID 已不属于 Codex 执行器，已拒绝终止无关进程。" };
   }
-  return { ok: true, cmdline };
+  return { ok: true, dead: false, cmdline };
 }
 
 function stopRunningTask(params) {
@@ -1822,16 +1861,17 @@ function stopRunningTask(params) {
     const initialStore = readStatusStore();
     const initRuns = initialStore.runs || {};
 
-    // Locate the active running entry (either directly keyed or a running child whose conv_id matches)
+    // Locate the active running/stopping entry (either directly keyed or a child whose conv_id matches)
+    const isActiveSt = (e) => e && typeof e === "object" && (e.status === "running" || e.status === "stopping");
     let runKey = "";
-    if (key && initRuns[key] && initRuns[key].status === "running") {
+    if (key && isActiveSt(initRuns[key])) {
       runKey = key;
-    } else if (conv && initRuns[conv] && initRuns[conv].status === "running") {
+    } else if (conv && isActiveSt(initRuns[conv])) {
       runKey = conv;
     } else {
       const parentKey = key || conv;
       for (const [k, v] of Object.entries(initRuns)) {
-        if (!v || typeof v !== "object" || v.status !== "running") continue;
+        if (!isActiveSt(v)) continue;
         if (parentKey && String(v.conv_id || "").trim() === parentKey) {
           runKey = k;
           break;
@@ -1846,8 +1886,26 @@ function stopRunningTask(params) {
       return { ok: false, notFound: true, error: "No running Codex task found" };
     }
 
-    const pid = Number(initRuns[runKey].runner_pid || 0);
+    const pid = resolveEntryPid(runKey, initRuns[runKey]);
     const idCheck = verifyRunnerProcessIdentity(pid);
+    if (idCheck.dead) {
+      return mutateStatusStore((store) => {
+        const entry = store.runs && store.runs[runKey];
+        if (!entry || typeof entry !== "object") {
+          return { save: false, result: { ok: false, notFound: true, error: "No running Codex task found" } };
+        }
+        const now = Math.floor(Date.now() / 1000);
+        entry.status = "cancelled";
+        entry.runner_pid = null;
+        entry.finished_at = now;
+        entry.updated_at = now;
+        return {
+          save: true,
+          activeKey: store.active_key || runKey,
+          result: { ok: true, key: runKey, pid, killed: false, cleanedStale: true, message: idCheck.reason },
+        };
+      });
+    }
     if (!idCheck.ok) {
       return { ok: false, killed: false, error: idCheck.reason };
     }

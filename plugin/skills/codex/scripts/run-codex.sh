@@ -888,6 +888,7 @@ if [[ "$MODE" == "set-status" ]]; then
   ST_E=""
   ST_T=""
   ST_RUN_ID=""
+  ST_FORCE="0"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --status) ST_VAL="${2:-ready}"; shift 2 ;;
@@ -899,6 +900,7 @@ if [[ "$MODE" == "set-status" ]]; then
       --model) ST_M="${2:-}"; shift 2 ;;
       --effort) ST_E="${2:-}"; shift 2 ;;
       --tier) ST_T="${2:-}"; shift 2 ;;
+      --force) ST_FORCE="1"; shift ;;
       *) shift ;;
     esac
   done
@@ -911,7 +913,7 @@ if [[ "$MODE" == "set-status" ]]; then
     mkdir -p "$CODEX_DIR" 2>/dev/null || true
     set +e
     STATUS_PATH="$STATUS_PATH" ST_VAL="$ST_VAL" ST_WS="$ST_WS" ST_PROJ="$ST_PROJ" \
-    ST_SID="$ST_SID" ST_TITLE="$ST_TITLE" ST_RUN_ID="$ST_RUN_ID" ST_M="$ST_M" ST_E="$ST_E" ST_T="$ST_T" \
+    ST_SID="$ST_SID" ST_TITLE="$ST_TITLE" ST_RUN_ID="$ST_RUN_ID" ST_M="$ST_M" ST_E="$ST_E" ST_T="$ST_T" ST_FORCE="$ST_FORCE" \
     "$PY_BIN" - <<'PY'
 import json, os, sys, time
 try:
@@ -971,29 +973,73 @@ try:
     st_val = os.environ["ST_VAL"]
     st_sid = os.environ.get("ST_SID", "")
     st_run_id = os.environ.get("ST_RUN_ID", "")
+    st_force = os.environ.get("ST_FORCE", "0") == "1"
     mutated = False
     found_running = False
+
+    def resolve_entry_pid(rk, rv):
+        try:
+            rp = int(rv.get("runner_pid") or 0)
+            if rp > 1:
+                return rp
+        except Exception:
+            pass
+        if isinstance(rk, str) and rk.startswith("run-"):
+            parts = rk.rsplit("-", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                rp = int(parts[1])
+                if rp > 1:
+                    return rp
+        return 0
+
+    def is_actively_running(rk, rv):
+        if not isinstance(rv, dict) or rv.get("status") not in ("running", "stopping"):
+            return False
+        if st_force:
+            rv["status"] = "cancelled"
+            rv["runner_pid"] = None
+            rv["finished_at"] = now
+            rv["updated_at"] = now
+            return False
+        pid = resolve_entry_pid(rk, rv)
+        if pid > 1 and pid != os.getpid():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                rv["status"] = "cancelled"
+                rv["runner_pid"] = None
+                rv["finished_at"] = now
+                rv["updated_at"] = now
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return True
+        return True
 
     def has_running_child(target_key, target_entry):
         t_ws = (target_entry.get("ws_key") or (os.path.realpath(target_entry["workspace"]).rstrip("/") if target_entry.get("workspace") else "")) if isinstance(target_entry, dict) else ""
         t_sid = (target_entry.get("session_id") or "").strip() if isinstance(target_entry, dict) else ""
         for rk, rv in runs.items():
-            if rk == target_key or not isinstance(rv, dict) or rv.get("status") != "running":
+            if rk == target_key or not isinstance(rv, dict) or rv.get("status") not in ("running", "stopping"):
                 continue
             r_conv = (rv.get("conv_id") or "").strip()
+            matched = False
             if r_conv and r_conv == target_key:
-                return True
-            if not r_conv and t_sid and (rv.get("session_id") or "").strip() == t_sid:
+                matched = True
+            elif not r_conv and t_sid and (rv.get("session_id") or "").strip() == t_sid:
                 r_ws = rv.get("ws_key") or (os.path.realpath(rv["workspace"]).rstrip("/") if rv.get("workspace") else "")
                 if not t_ws or not r_ws or r_ws == t_ws:
-                    return True
+                    matched = True
+            if matched and is_actively_running(rk, rv):
+                return True
         return False
 
     if st_val == "exited":
         if st_run_id:
             v = runs.get(st_run_id)
             if isinstance(v, dict):
-                if v.get("status") == "running" or has_running_child(st_run_id, v):
+                if is_actively_running(st_run_id, v) or has_running_child(st_run_id, v):
                     found_running = True
                 else:
                     v["status"] = "exited"
@@ -1001,16 +1047,16 @@ try:
                     v["finished_at"] = now
                     mutated = True
             else:
-                orphans = [cv for cv in runs.values() if isinstance(cv, dict) and cv.get("conv_id") == st_run_id]
+                orphans = [(ck, cv) for ck, cv in runs.items() if isinstance(cv, dict) and cv.get("conv_id") == st_run_id]
                 if orphans:
-                    if any(cv.get("status") == "running" for cv in orphans):
+                    if any(is_actively_running(ck, cv) for ck, cv in orphans):
                         found_running = True
                     else:
                         runs[st_run_id] = {
                             "run_id": st_run_id,
                             "status": "exited",
-                            "workspace": orphans[0].get("workspace", ""),
-                            "ws_key": orphans[0].get("ws_key", ""),
+                            "workspace": orphans[0][1].get("workspace", ""),
+                            "ws_key": orphans[0][1].get("ws_key", ""),
                             "updated_at": now,
                             "finished_at": now,
                         }
@@ -1023,7 +1069,7 @@ try:
                 if ws_key and v_ws != ws_key:
                     continue
                 if v.get("session_id") == st_sid:
-                    if v.get("status") == "running" or has_running_child(k, v):
+                    if is_actively_running(k, v) or has_running_child(k, v):
                         found_running = True
                     else:
                         v["status"] = "exited"
@@ -1036,7 +1082,7 @@ try:
                     continue
                 v_ws = v.get("ws_key") or (os.path.realpath(v["workspace"]).rstrip("/") if v.get("workspace") else "")
                 if v_ws == ws_key:
-                    if v.get("status") == "running" or has_running_child(k, v):
+                    if is_actively_running(k, v) or has_running_child(k, v):
                         found_running = True
                     else:
                         v["status"] = "exited"
@@ -1046,7 +1092,7 @@ try:
         else:
             target_key = store.get("active_key", "")
             if target_key and target_key in runs and isinstance(runs[target_key], dict):
-                if runs[target_key].get("status") == "running" or has_running_child(target_key, runs[target_key]):
+                if is_actively_running(target_key, runs[target_key]) or has_running_child(target_key, runs[target_key]):
                     found_running = True
                 else:
                     runs[target_key]["status"] = "exited"
@@ -2677,7 +2723,27 @@ run_codex_cmd() {
   local attempt=1
   start_ts="$(date +%s)"
   RUN_ID="run-${start_ts}-$$"
+  RUN_FINALIZED="0"
+  CODEX_CHILD_PID=""
   write_console_status "running" "${SESSION_ID:-}" "$start_ts" "" "" "" "" ""
+  _on_run_signal() {
+    local sig_rc="${1:-143}"
+    trap - INT TERM HUP
+    if [[ -n "${CODEX_CHILD_PID:-}" ]]; then
+      kill -TERM "$CODEX_CHILD_PID" 2>/dev/null || true
+    fi
+    if [[ "${RUN_FINALIZED:-0}" != "1" ]]; then
+      RUN_FINALIZED="1"
+      local sig_end sig_el
+      sig_end="$(date +%s)"
+      sig_el=$((sig_end - start_ts))
+      write_console_status "cancelled" "${SESSION_ID:-}" "$start_ts" "$sig_el" "$sig_rc" "" "" ""
+    fi
+    exit "$sig_rc"
+  }
+  trap '_on_run_signal 130' INT
+  trap '_on_run_signal 143' TERM
+  trap '_on_run_signal 129' HUP
 
   # When the user explicitly confirmed --quit-app-on-lock for resume, release the lock upfront
   # so we skip a redundant doomed first attempt.
@@ -2688,6 +2754,7 @@ run_codex_cmd() {
 
   while true; do
     exit_code=0
+    CODEX_CHILD_PID=""
     if [[ "$USE_JSON_EVENTS" -eq 1 ]]; then
       if [[ "$VERBOSE" == "1" ]]; then
         "$@" < "$INPUT_FILE" 2>"$LOG_FILE" | tee "$EVENTS_FILE" || exit_code=${PIPESTATUS[0]}
@@ -2695,13 +2762,19 @@ run_codex_cmd() {
           cat "$LOG_FILE" >&2
         fi
       else
-        "$@" < "$INPUT_FILE" >"$EVENTS_FILE" 2>"$LOG_FILE" || exit_code=$?
+        "$@" < "$INPUT_FILE" >"$EVENTS_FILE" 2>"$LOG_FILE" &
+        CODEX_CHILD_PID=$!
+        wait "$CODEX_CHILD_PID" || exit_code=$?
+        CODEX_CHILD_PID=""
       fi
     else
       if [[ "$VERBOSE" == "1" ]]; then
         "$@" < "$INPUT_FILE" 2>&1 | tee "$LOG_FILE" || exit_code=${PIPESTATUS[0]}
       else
-        "$@" < "$INPUT_FILE" >"$LOG_FILE" 2>&1 || exit_code=$?
+        "$@" < "$INPUT_FILE" >"$LOG_FILE" 2>&1 &
+        CODEX_CHILD_PID=$!
+        wait "$CODEX_CHILD_PID" || exit_code=$?
+        CODEX_CHILD_PID=""
       fi
     fi
 
@@ -2771,6 +2844,8 @@ run_codex_cmd() {
       echo "-------------------------------" >&2
     fi
     echo "Hint: If this is an authentication error, run 'codex login' in your terminal once to sign in." >&2
+    RUN_FINALIZED="1"
+    trap - INT TERM HUP
     write_console_status "error" "${captured_sid:-${SESSION_ID:-}}" "$start_ts" "$elapsed_s" "$exit_code" "" "" ""
     exit "$exit_code"
   fi
@@ -2778,6 +2853,8 @@ run_codex_cmd() {
   if [[ "$MODE" == "fork" ]]; then
     if [[ -z "$captured_sid" ]] || [[ "$captured_sid" == "${FORK_SOURCE_SESSION_ID:-}" ]]; then
       echo "ERROR: fork completed without a distinct new session ID (source: '${FORK_SOURCE_SESSION_ID:-unknown}'). Cleared stale session file to prevent accidentally resuming the source thread." >&2
+      RUN_FINALIZED="1"
+      trap - INT TERM HUP
       write_console_status "error" "" "$start_ts" "$elapsed_s" "1" "" "" ""
       exit 1
     fi
@@ -2807,6 +2884,8 @@ run_codex_cmd() {
       fi
     fi
   fi
+  RUN_FINALIZED="1"
+  trap - INT TERM HUP
   write_console_status "done" "${captured_sid:-${SESSION_ID:-}}" "$start_ts" "$elapsed_s" "0" "$usage_summary" "$git_status_out" "$git_diff_stat"
 
   if [[ "$VERBOSE" != "1" ]]; then

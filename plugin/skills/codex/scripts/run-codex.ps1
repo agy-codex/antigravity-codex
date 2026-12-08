@@ -677,6 +677,38 @@ if ($Mode -eq "set-status") {
       $wsKey = if (-not [string]::IsNullOrWhiteSpace($resolvedWs)) { $resolvedWs.TrimEnd('\', '/') } else { "" }
       $mutated = $false
       $foundRunning = $false
+      $isActivelyRunning = {
+        param([string]$Rk, $Rv)
+        if (-not $Rv -or (($Rv.status -ne "running") -and ($Rv.status -ne "stopping"))) { return $false }
+        if ($Force) {
+          $Rv.status = "cancelled"
+          $Rv.runner_pid = $null
+          $Rv.finished_at = $now
+          $Rv.updated_at = $now
+          return $false
+        }
+        $pidVal = 0
+        if ($Rv.runner_pid -and ([int]::TryParse([string]$Rv.runner_pid, [ref]$pidVal))) {}
+        if (($pidVal -le 1) -and $Rk -and ($Rk -match '^run-\d+-(\d+)$')) {
+          [void][int]::TryParse($Matches[1], [ref]$pidVal)
+        }
+        if (($pidVal -gt 1) -and ($pidVal -ne $PID)) {
+          $alive = $true
+          try {
+            $null = [System.Diagnostics.Process]::GetProcessById($pidVal)
+          } catch [System.ArgumentException] {
+            $alive = $false
+          } catch {}
+          if (-not $alive) {
+            $Rv.status = "cancelled"
+            $Rv.runner_pid = $null
+            $Rv.finished_at = $now
+            $Rv.updated_at = $now
+            return $false
+          }
+        }
+        return $true
+      }
       $hasRunningChild = {
         param([string]$TargetKey, $TargetEntry)
         $tWs = if ($TargetEntry -and $TargetEntry.ws_key) { ([string]$TargetEntry.ws_key).TrimEnd('\', '/') } elseif ($TargetEntry -and $TargetEntry.workspace) { ([string]$TargetEntry.workspace).TrimEnd('\', '/') } else { "" }
@@ -684,20 +716,22 @@ if ($Mode -eq "set-status") {
         foreach ($rk in @($runs.Keys)) {
           if ($rk -eq $TargetKey) { continue }
           $rv = $runs[$rk]
-          if (-not $rv -or ($rv.status -ne "running")) { continue }
+          if (-not $rv -or (($rv.status -ne "running") -and ($rv.status -ne "stopping"))) { continue }
           $rConv = if ($rv.conv_id) { ([string]$rv.conv_id).Trim() } else { "" }
-          if ($rConv -and ($rConv -eq $TargetKey)) { return $true }
-          if ((-not $rConv) -and $tSid -and $rv.session_id -and (([string]$rv.session_id).Trim() -eq $tSid)) {
+          $matched = $false
+          if ($rConv -and ($rConv -eq $TargetKey)) { $matched = $true }
+          elseif ((-not $rConv) -and $tSid -and $rv.session_id -and (([string]$rv.session_id).Trim() -eq $tSid)) {
             $rWs = if ($rv.ws_key) { ([string]$rv.ws_key).TrimEnd('\', '/') } elseif ($rv.workspace) { ([string]$rv.workspace).TrimEnd('\', '/') } else { "" }
-            if ((-not $tWs) -or (-not $rWs) -or ($rWs -eq $tWs)) { return $true }
+            if ((-not $tWs) -or (-not $rWs) -or ($rWs -eq $tWs)) { $matched = $true }
           }
+          if ($matched -and (& $isActivelyRunning $rk $rv)) { return $true }
         }
         return $false
       }
       if ($Status -eq "exited") {
         if (-not [string]::IsNullOrWhiteSpace($RunId)) {
           if ($runs.Contains($RunId)) {
-            if (($runs[$RunId].status -eq "running") -or (& $hasRunningChild $RunId $runs[$RunId])) {
+            if ((& $isActivelyRunning $RunId $runs[$RunId]) -or (& $hasRunningChild $RunId $runs[$RunId])) {
               $foundRunning = $true
             } else {
               $runs[$RunId].status = "exited"
@@ -713,7 +747,7 @@ if ($Mode -eq "set-status") {
             $vWs = if ($v.ws_key) { ([string]$v.ws_key).TrimEnd('\', '/') } elseif ($v.workspace) { ([string]$v.workspace).TrimEnd('\', '/') } else { "" }
             if ($wsKey -and ($vWs -ne $wsKey)) { continue }
             if ($v.session_id -eq $Session) {
-              if (($v.status -eq "running") -or (& $hasRunningChild $k $v)) {
+              if ((& $isActivelyRunning $k $v) -or (& $hasRunningChild $k $v)) {
                 $foundRunning = $true
               } else {
                 $v.status = "exited"
@@ -729,7 +763,7 @@ if ($Mode -eq "set-status") {
             if (-not $v) { continue }
             $vWs = if ($v.ws_key) { ([string]$v.ws_key).TrimEnd('\', '/') } elseif ($v.workspace) { ([string]$v.workspace).TrimEnd('\', '/') } else { "" }
             if ($vWs -eq $wsKey) {
-              if (($v.status -eq "running") -or (& $hasRunningChild $k $v)) {
+              if ((& $isActivelyRunning $k $v) -or (& $hasRunningChild $k $v)) {
                 $foundRunning = $true
               } else {
                 $v.status = "exited"

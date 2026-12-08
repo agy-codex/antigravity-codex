@@ -2457,6 +2457,75 @@ print("Auth Refactor" not in pm, "Dark Mode UI" in pm, "Ancient Chat" in pm)
   kill "$MEM_PID" >/dev/null 2>&1 || true
   wait "$MEM_PID" >/dev/null 2>&1 || true
 
+  # Zombie running-state deadlock recovery:
+  # 1) Dead-PID running task -> POST /api/stop reaps it to cancelled (ok=true, cleanedStale=true)
+  # 2) Dead-PID running child -> Bash set-status --status exited & POST /api/exit reap child and exit cleanly
+  # 3) --force escape hatch exits a runner_pid=null stuck entry
+  # 4) SIGTERM during execute triggers trap and writes status=cancelled
+  python3 - "$STATUS_FILE_P1" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, "r", encoding="utf-8"))
+d["runs"]["conv-zombie-stop"] = {"run_id": "conv-zombie-stop", "status": "ready", "workspace": "/tmp/ws-z1", "updated_at": 1796600000}
+d["runs"]["run-1796600001-999991"] = {"run_id": "run-1796600001-999991", "conv_id": "conv-zombie-stop", "status": "running", "runner_pid": 999991, "workspace": "/tmp/ws-z1", "updated_at": 1796600001}
+d["runs"]["conv-zombie-exit-bash"] = {"run_id": "conv-zombie-exit-bash", "status": "ready", "workspace": "/tmp/ws-z2", "updated_at": 1796600000}
+d["runs"]["run-1796600002-999992"] = {"run_id": "run-1796600002-999992", "conv_id": "conv-zombie-exit-bash", "status": "running", "runner_pid": 999992, "workspace": "/tmp/ws-z2", "updated_at": 1796600002}
+d["runs"]["conv-zombie-exit-node"] = {"run_id": "conv-zombie-exit-node", "status": "ready", "workspace": "/tmp/ws-z3", "updated_at": 1796600000}
+d["runs"]["run-1796600003-999993"] = {"run_id": "run-1796600003-999993", "conv_id": "conv-zombie-exit-node", "status": "running", "runner_pid": 999993, "workspace": "/tmp/ws-z3", "updated_at": 1796600003}
+d["runs"]["conv-force-exit"] = {"run_id": "conv-force-exit", "status": "running", "runner_pid": None, "workspace": "/tmp/ws-z4", "updated_at": 1796600000}
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, ensure_ascii=False, indent=2)
+PY
+  Z_STOP_RES="$(curl -fsS -X POST "http://127.0.0.1:${P1_PORT}/api/stop?key=conv-zombie-stop")"
+  Z_STOP_CHECK="$(python3 -c '
+import json, sys
+r = json.loads(sys.argv[1])
+st = json.load(open(sys.argv[2]))["runs"]["run-1796600001-999991"]
+print(r.get("ok"), r.get("cleanedStale"), r.get("killed"), st.get("status"))
+' "$Z_STOP_RES" "$STATUS_FILE_P1")"
+  assert_eq "POST /api/stop reaps dead-PID zombie running child to cancelled" "True True False cancelled" "$Z_STOP_CHECK"
+
+  CODEX_HOME="$P1_HOME" "$RUNNER" set-status --status exited --run-id "conv-zombie-exit-bash" >/dev/null 2>&1
+  Z_BASH_RC=$?
+  Z_BASH_CHECK="$(python3 -c 'import json, sys; r=json.load(open(sys.argv[1]))["runs"]; print(r["conv-zombie-exit-bash"]["status"], r["run-1796600002-999992"]["status"])' "$STATUS_FILE_P1")"
+  assert_eq "Bash set-status exited reaps dead-PID child and exits 0" "0" "$Z_BASH_RC"
+  assert_eq "Bash set-status exited marks parent exited and dead child cancelled" "exited cancelled" "$Z_BASH_CHECK"
+
+  Z_NODE_HTTP="$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${P1_PORT}/api/exit?key=conv-zombie-exit-node")"
+  Z_NODE_CHECK="$(python3 -c 'import json, sys; r=json.load(open(sys.argv[1]))["runs"]; print(r["conv-zombie-exit-node"]["status"], r["run-1796600003-999993"]["status"])' "$STATUS_FILE_P1")"
+  assert_eq "POST /api/exit reaps dead-PID child and returns HTTP 200" "200" "$Z_NODE_HTTP"
+  assert_eq "POST /api/exit marks parent exited and dead child cancelled" "exited cancelled" "$Z_NODE_CHECK"
+
+  CODEX_HOME="$P1_HOME" "$RUNNER" set-status --status exited --run-id "conv-force-exit" --force >/dev/null 2>&1
+  assert_eq "Bash set-status exited --force clears runner_pid=null stuck entry" "0" "$?"
+
+  # SIGTERM trap writes cancelled status when run-codex.sh is terminated mid-run
+  SIG_HOME="${TMP_ROOT}/sig_codex_home"
+  SIG_BIN="${TMP_ROOT}/sig_bin"
+  SIG_WS="${TMP_ROOT}/sig_ws"
+  mkdir -p "$SIG_HOME" "$SIG_BIN" "$SIG_WS"
+  cat > "${SIG_BIN}/codex" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "exec" && "${2:-}" == "--help" ]]; then
+  echo "Usage: codex exec --json --output-last-message --skip-git-repo-check"
+  exit 0
+fi
+sleep 15
+MOCK
+  chmod +x "${SIG_BIN}/codex"
+  PATH="${SIG_BIN}:${PATH}" CODEX_HOME="$SIG_HOME" "$RUNNER" execute "$SIG_WS" --conv-id "conv-sig-1" --prompt "long task" >/dev/null 2>&1 &
+  SIG_RUNNER_PID=$!
+  for _ in $(seq 1 40); do
+    if [[ -f "${SIG_HOME}/antigravity-codex-status.json" ]] && grep -q '"status": "running"' "${SIG_HOME}/antigravity-codex-status.json" 2>/dev/null; then
+      break
+    fi
+    sleep 0.05
+  done
+  kill -TERM "$SIG_RUNNER_PID" 2>/dev/null || true
+  wait "$SIG_RUNNER_PID" 2>/dev/null || true
+  SIG_STATUS="$(python3 -c 'import json, sys; r=json.load(open(sys.argv[1]))["runs"]; vals=[v.get("status") for k,v in r.items() if k.startswith("run-")]; print(vals[0] if vals else "")' "${SIG_HOME}/antigravity-codex-status.json" 2>/dev/null || true)"
+  assert_eq "SIGTERM during run-codex.sh writes cancelled status via signal trap" "cancelled" "$SIG_STATUS"
+
   kill "$P1_PID" >/dev/null 2>&1 || true
   wait "$P1_PID" >/dev/null 2>&1 || true
 fi
