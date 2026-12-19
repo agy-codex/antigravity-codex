@@ -1831,16 +1831,37 @@ try {
         $runs[$runKey] = $entry
         if ($effConvId -and $runs.Contains($effConvId)) {
           $convEntry = $runs[$effConvId]
-          $convWs = if ($convEntry.ws_key) { [string]$convEntry.ws_key } else { "" }
+          $convWs = if ($convEntry.ws_key) { [string]$convEntry.ws_key } else { ([string]$convEntry.workspace).TrimEnd('\', '/') }
           $convBid = if ($convEntry.binding_id) { [string]$convEntry.binding_id } else { "" }
-          $exactBid = (-not [string]::IsNullOrWhiteSpace($convBid)) -and ($convBid -eq $script:RunBindingId)
+          $exactBid = (-not [string]::IsNullOrWhiteSpace($convBid)) -and ($convBid -ceq $script:RunBindingId)
           $sameWs = [string]::IsNullOrWhiteSpace($convWs) -or ($convWs -eq $wsKey)
-          $sameBinding = if (-not [string]::IsNullOrWhiteSpace($convBid)) { $exactBid } else { ($StartedAt -ge [long]($convEntry.updated_at)) }
+          $sameBinding = if ($convBid) { $exactBid } else { $sameWs -and ($StartedAt -ge [long]$convEntry.updated_at) }
           if (($convEntry.status -ne "exited") -and $sameBinding) {
-            if ($now -gt [long]($convEntry.updated_at)) { $convEntry.updated_at = $now }
-            if ((-not [string]::IsNullOrWhiteSpace($Sid)) -and [string]::IsNullOrWhiteSpace($convEntry.session_id) -and ($exactBid -or $sameWs)) {
-              $convEntry.session_id = $Sid
+            # 无绑定 ID 时，启动落盘跨秒也不能让本次结束回写被判为过期。
+            $updateTime = if (-not $convBid -and $Status -eq "running") { $StartedAt } else { $now }
+            if ($updateTime -gt [long]$convEntry.updated_at) { $convEntry.updated_at = $updateTime }
+            if ((-not [string]::IsNullOrWhiteSpace($Sid)) -and ($convEntry.session_id -cne $Sid)) {
+              # 旧运行可能更晚结束，按启动时间判断是否已有更新的线程。
+              $newer = $runs.Values.Where({
+                $_.conv_id -ceq $effConvId -and [string]$_.binding_id -ceq $convBid -and [long]$_.started_at -gt $StartedAt
+              }, 'First')
+              if (-not $convEntry.session_id -or -not $newer.Count) {
+                $convEntry | Add-Member -NotePropertyMembers @{ session_id = $Sid; session_title = $sessTitle } -Force
+              }
             }
+          }
+        }
+        foreach ($key in $runs.Keys) {
+          $v = $runs[$key]
+          if ($key -eq $runKey -or $key -notlike "run-*" -or $v.status -notin "running", "stopping") { continue }
+          $runnerPid = 0
+          if (-not [int]::TryParse([string]$v.runner_pid, [ref]$runnerPid) -or $runnerPid -le 1 -or $runnerPid -eq $PID) { continue }
+          try {
+            [System.Diagnostics.Process]::GetProcessById($runnerPid).Dispose()
+          } catch [System.ArgumentException] {
+            $v | Add-Member -NotePropertyMembers @{ status = "cancelled"; runner_pid = $null; finished_at = $now; updated_at = $now } -Force
+          } catch {
+            # 无法确认进程是否退出时保留原状态。
           }
         }
         $otherRunning = @($runs.Keys | Where-Object { ($_ -ne $runKey) -and ($runs[$_].status -eq "running") })

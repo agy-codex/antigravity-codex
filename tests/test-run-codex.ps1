@@ -300,6 +300,44 @@ c.commit()
   Assert-Contains "fork passes source session ID" "sess-active-1" $forkArgs
   Assert-Eq "fork saves new session ID" "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb" ((Get-Content -LiteralPath (Join-Path $tmpRoot "forked\last.session_id") -Raw).Trim())
 
+  $env:CODEX_HOME = Join-Path $tmpRoot "sync-home"
+  New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
+  $syncFile = Join-Path $env:CODEX_HOME "antigravity-codex-status.json"
+  $syncOut = Join-Path $tmpRoot "sync.md"
+  $syncRuns = @{
+    "conv-sync" = @{ binding_id = "b1"; ws_key = $workspace; status = "ready"; session_id = "original"; session_title = "旧标题"; updated_at = 1 }
+    "run-other" = @{ conv_id = "conv-sync"; binding_id = "b2"; started_at = 4102444800; status = "done" }
+    "run-dead" = @{ status = "running"; runner_pid = 2147483647 }
+    "run-stopping" = @{ status = "stopping"; runner_pid = 2147483647 }
+  }
+  @{ schema_version = 2; active_key = "run-dead"; runs = $syncRuns } | ConvertTo-Json -Depth 4 | Set-Content $syncFile
+  $env:MOCK_SESSION_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+  & $runner execute $workspace $planFile $syncOut -ConvId "conv-sync" | Out-Null
+  $sync = Get-Content $syncFile -Raw | ConvertFrom-Json
+  Assert-Eq "同绑定 execute 切换线程，不受其他绑定影响" $env:MOCK_SESSION_ID $sync.runs.'conv-sync'.session_id
+  Assert-Eq "新线程清空旧标题" "" $sync.runs.'conv-sync'.session_title
+  foreach ($key in "run-dead", "run-stopping") {
+    $dead = $sync.runs.$key
+    Assert-Eq "收割 $key" "cancelled" $dead.status
+    Assert-Eq "清理 $key 的 PID 和时间戳" "True" ($null -eq $dead.runner_pid -and $dead.finished_at -gt 0 -and $dead.finished_at -eq $dead.updated_at)
+  }
+  Assert-Eq "死亡进程不占用 active_key" "done" $sync.runs.($sync.active_key).status
+  $env:MOCK_SESSION_ID = "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"
+  & $runner fork $workspace $planFile $syncOut -Session "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" -ConvId "conv-sync" | Out-Null
+  $sync = Get-Content $syncFile -Raw | ConvertFrom-Json
+  Assert-Eq "同绑定 fork 写入新线程" $env:MOCK_SESSION_ID $sync.runs.'conv-sync'.session_id
+  # 将未来启动的子运行改为同绑定，模拟旧运行延迟落盘。
+  $sync.runs.'run-other'.binding_id = "b1"
+  $sync | ConvertTo-Json -Depth 6 | Set-Content $syncFile
+  $env:MOCK_SESSION_ID = "11111111-2222-3333-4444-555555555555"
+  & $runner execute $workspace $planFile $syncOut -ConvId "conv-sync" | Out-Null
+  Assert-Eq "晚结束的旧运行不覆盖新线程" "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb" (Get-Content $syncFile -Raw | ConvertFrom-Json).runs.'conv-sync'.session_id
+  $sync.runs.'conv-sync'.binding_id = ""
+  $sync | ConvertTo-Json -Depth 6 | Set-Content $syncFile
+  & $runner execute $workspace $planFile $syncOut -ConvId "conv-sync" | Out-Null
+  Assert-Eq "无绑定 ID 时同工作区的新运行可切换线程" $env:MOCK_SESSION_ID (Get-Content $syncFile -Raw | ConvertFrom-Json).runs.'conv-sync'.session_id
+  $env:CODEX_HOME = $codexHome1
+
   Write-Output "=== Test 7: doctor, -Structured, telemetry, cleanup-worktree ==="
   $docOk = (& pwsh -NoProfile -File $runner doctor 2>&1) -join "`n"
   Assert-Contains "doctor passes on healthy mock env" "Doctor passed" $docOk

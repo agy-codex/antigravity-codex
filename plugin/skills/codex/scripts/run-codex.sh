@@ -2453,11 +2453,33 @@ try:
         conv_bid = str(conv_entry.get("binding_id") or "").strip()
         exact_bid = bool(conv_bid and child_binding_id and conv_bid == child_binding_id)
         same_ws = (not conv_ws) or (conv_ws == ws_key)
-        same_binding = exact_bid if conv_bid else ((entry.get("started_at") or 0) >= (conv_entry.get("updated_at") or 0))
+        started = entry.get("started_at") or 0
+        same_binding = exact_bid if conv_bid else (same_ws and started >= (conv_entry.get("updated_at") or 0))
         if conv_entry.get("status") != "exited" and same_binding:
-            conv_entry["updated_at"] = max(conv_entry.get("updated_at") or 0, now)
-            if cur_sid and not conv_entry.get("session_id") and (exact_bid or same_ws):
-                conv_entry["session_id"] = cur_sid
+            # 无绑定 ID 时，启动落盘跨秒也不能让本次结束回写被判为过期。
+            update_time = started if not conv_bid and entry["status"] == "running" else now
+            conv_entry["updated_at"] = max(conv_entry.get("updated_at") or 0, update_time)
+            if cur_sid.strip() and cur_sid != conv_entry.get("session_id"):
+                # 旧运行可能更晚结束，按启动时间判断是否已有更新的线程。
+                newer = any(
+                    isinstance(v, dict) and v.get("conv_id") == conv_id_val
+                    and (v.get("binding_id") or "") == conv_bid and (v.get("started_at") or 0) > started
+                    for v in runs.values()
+                )
+                if not conv_entry.get("session_id") or not newer:
+                    conv_entry.update(session_id=cur_sid, session_title=sess_title)
+
+    for k, v in runs.items():
+        if k == run_key or not k.startswith("run-") or not isinstance(v, dict) or v.get("status") not in ("running", "stopping"):
+            continue
+        try:
+            pid = to_int(str(v.get("runner_pid"))) or 0
+            if os.name == "posix" and pid > 1 and pid != os.getpid():
+                os.kill(pid, 0)
+        except ProcessLookupError:
+            v.update(status="cancelled", runner_pid=None, finished_at=now, updated_at=now)
+        except (OSError, OverflowError):
+            pass
 
     other_running = [k for k, v in runs.items() if k != run_key and isinstance(v, dict) and v.get("status") == "running"]
     if entry["status"] == "running":

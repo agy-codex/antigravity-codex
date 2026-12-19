@@ -1373,6 +1373,55 @@ MOCK_SESSION_ID="live-sid-A" CODEX_HOME="$LIVE_HOME" \
 BACKFILLED_SID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("runs",{}).get("conv-live-A",{}).get("session_id",""))' "${LIVE_HOME}/antigravity-codex-status.json")"
 assert_eq "first execute with --conv-id backfills session_id onto conv-live-A binding" "live-sid-A" "$BACKFILLED_SID"
 
+SYNC_HOME="${TMP_ROOT}/sync-home"
+SYNC_FILE="$SYNC_HOME/antigravity-codex-status.json"
+SYNC_OUT="${TMP_ROOT}/sync.md"
+mkdir -p "$SYNC_HOME"
+cat >"$SYNC_FILE" <<JSON
+{"schema_version":2,"active_key":"run-dead","runs":{
+  "conv-sync":{"binding_id":"b1","status":"ready","session_id":"original","session_title":"旧标题","updated_at":1},
+  "run-other":{"conv_id":"conv-sync","binding_id":"b2","started_at":4102444800,"status":"done"},
+  "run-dead":{"status":"running","runner_pid":2147483647},
+  "run-stopping":{"status":"stopping","runner_pid":2147483647}
+}}
+JSON
+MOCK_SESSION_ID="sync-execute" CODEX_HOME="$SYNC_HOME" "$RUNNER" execute "$LIVE_WS" "$PLAN_FILE" "$SYNC_OUT" --conv-id conv-sync >/dev/null
+SYNC_CHECK="$(python3 - "$SYNC_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d["runs"]
+c = r["conv-sync"]
+print(c["session_id"], repr(c["session_title"]), r[d["active_key"]]["status"])
+for k in ("run-dead", "run-stopping"):
+    v = r[k]
+    print(v["status"], v["runner_pid"], v.get("finished_at", 0) > 0 and v["finished_at"] == v["updated_at"])
+PY
+)"
+assert_eq "同绑定 execute 重置标题，隔离其他绑定并收割死亡进程" "sync-execute '' done
+cancelled None True
+cancelled None True" "$SYNC_CHECK"
+MOCK_SESSION_ID="sync-fork" CODEX_HOME="$SYNC_HOME" "$RUNNER" fork "$LIVE_WS" "$PLAN_FILE" "$SYNC_OUT" --session sync-execute --conv-id conv-sync >/dev/null
+SYNC_SID="$(python3 - "$SYNC_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["runs"]["conv-sync"]["session_id"])
+# 将未来启动的子运行改为同绑定，模拟旧运行延迟落盘。
+d["runs"]["run-other"]["binding_id"] = "b1"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+)"
+assert_eq "同绑定 fork 写入新线程" "sync-fork" "$SYNC_SID"
+MOCK_SESSION_ID="sync-late" CODEX_HOME="$SYNC_HOME" "$RUNNER" execute "$LIVE_WS" "$PLAN_FILE" "$SYNC_OUT" --conv-id conv-sync >/dev/null
+assert_eq "晚结束的旧运行不覆盖新线程" "sync-fork" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["runs"]["conv-sync"]["session_id"])' "$SYNC_FILE")"
+python3 - "$SYNC_FILE" "$LIVE_WS" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+d["runs"]["conv-sync"].update(binding_id="", ws_key=os.path.realpath(sys.argv[2]))
+json.dump(d, open(sys.argv[1], "w"))
+PY
+MOCK_SESSION_ID="sync-legacy" CODEX_HOME="$SYNC_HOME" "$RUNNER" execute "$LIVE_WS" "$PLAN_FILE" "$SYNC_OUT" --conv-id conv-sync >/dev/null
+assert_eq "无绑定 ID 时同工作区的新运行可切换线程" "sync-legacy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["runs"]["conv-sync"]["session_id"])' "$SYNC_FILE")"
+
 # 2) Sibling idle chat B shares the exact same Codex history live-sid-A in the same repo
 CODEX_HOME="$LIVE_HOME" "$RUNNER" set-status --status ready --run-id "conv-live-B" --workspace "$LIVE_WS" --project "LiveRepo" --session "live-sid-A" >/dev/null 2>&1
 

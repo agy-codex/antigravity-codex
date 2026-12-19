@@ -203,13 +203,21 @@ function selectStateFromStore(store, requestedWs, pinnedKey, requestedConv) {
           // only require matching workspace for legacy entries without binding_id.
           if (!exactBinding && eWs && vWs && vWs !== eWs) return false;
           const vSid = String(v.session_id || "").trim();
-          if (eSid && vSid && vSid !== eSid) return false;
+          if (!exactBinding && eSid && vSid && vSid !== eSid) return false;
           // If the binding was reset/rebound after this child run started and doesn't match the same session, ignore stale child
           const vStarted = v.started_at || v.updated_at || 0;
           if ((!eSid || !vSid) && !exactBinding && eUpdated > 0 && vStarted > 0 && vStarted < eUpdated) return false;
           return true;
         })
         .sort((a, b) => {
+          const exactA = eBid && String(a.binding_id || "").trim() === eBid;
+          const exactB = eBid && String(b.binding_id || "").trim() === eBid;
+          if (exactA !== exactB) return exactA ? -1 : 1;
+          if (exactA) {
+            return (b.started_at || 0) - (a.started_at || 0)
+              || (b.updated_at || 0) - (a.updated_at || 0)
+              || Number(b.session_id === eSid) - Number(a.session_id === eSid);
+          }
           const ra = a.status === "running" ? 1 : 0;
           const rb = b.status === "running" ? 1 : 0;
           if (ra !== rb) return rb - ra;
@@ -227,6 +235,7 @@ function selectStateFromStore(store, requestedWs, pinnedKey, requestedConv) {
             mode: child.mode || e.mode,
             workspace: child.workspace || e.workspace,
             session_id: child.session_id || e.session_id,
+            session_title: child.session_id && child.session_id !== eSid ? (child.session_title || "") : e.session_title,
             started_at: child.started_at ?? e.started_at,
             finished_at: child.status === "running" ? null : (child.finished_at ?? e.finished_at),
             duration_s: child.duration_s ?? e.duration_s,
@@ -1049,7 +1058,8 @@ function renameSessionInDb(sessionId, newTitle) {
 function syncPendingCustomTitle(store, selectedKey, state) {
   try {
     if (!selectedKey || !state || !state.session_id || !state.custom_title) return;
-    if (state.custom_title_synced_sid === state.session_id) return;
+    // 已同步的自定义标题只属于原线程，切换线程后不能再次写入。
+    if (state.custom_title_synced_sid) return;
     const dbRes = renameSessionInDb(state.session_id, state.custom_title);
     if (dbRes.ok && dbRes.updated > 0) {
       mutateStatusStore((fresh) => {
@@ -1352,13 +1362,37 @@ async function getCodexQuota(forceRefresh = false) {
   return { quota: cachedQuota.data, liveFailed: false };
 }
 
+function reapDeadRuns(store) {
+  const isDead = ([key, run]) => {
+    if (!key.startsWith("run-") || !["running", "stopping"].includes(run?.status)) return false;
+    const pid = Number(run.runner_pid);
+    return Number.isInteger(pid) && pid > 1 && pid !== process.pid && !isProcessAlive(pid);
+  };
+  if (!Object.entries(store.runs).some(isDead)) return store;
+
+  // 轮询期间状态可能已变化，只收割锁内复查后仍确认退出的进程。
+  const result = mutateStatusStore((fresh) => {
+    const dead = Object.entries(fresh.runs).filter(isDead);
+    if (!dead.length) return { result: fresh };
+    const now = Math.floor(Date.now() / 1000);
+    for (const [, run] of dead) {
+      Object.assign(run, { status: "cancelled", runner_pid: null, finished_at: now, updated_at: now });
+    }
+    if (dead.some(([key]) => key === fresh.active_key)) {
+      fresh.active_key = Object.keys(fresh.runs).find(key => fresh.runs[key]?.status === "running") || "";
+    }
+    return { save: true, result: fresh };
+  });
+  return result.runs ? result : store;
+}
+
 async function buildPayload(req) {
   const { workspace, key, conv, full } = extractQueryParams(req);
   const auth = await checkCodexAuth();
   const quotaRes = await getCodexQuota(false);
   const quota = quotaRes.quota;
   const defaults = readTomlDefaults();
-  const store = readStatusStore();
+  const store = reapDeadRuns(readStatusStore());
   const selected = selectStateFromStore(store, workspace, key, conv);
   syncPendingCustomTitle(store, selected.selectedKey, selected.state);
   if (selected.state && selected.state.workspace) {
@@ -1910,7 +1944,7 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return !!(err && err.code === "EPERM");
+    return err?.code !== "ESRCH";
   }
 }
 
