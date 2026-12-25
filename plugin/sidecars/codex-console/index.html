@@ -1996,7 +1996,7 @@
   let quotaFailedSampledAt = null;
 
   function formatQuotaLabel(label) {
-    return label === "7d" ? "周额度" : (label + "额度");
+    return label + "额度";
   }
 
   function renderQuotaPill(quota, liveFailed) {
