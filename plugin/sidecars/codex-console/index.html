@@ -95,14 +95,15 @@
     color: var(--ink-soft);
     border-radius: 999px;
     padding: 2px 8px;
-    font-size: 0.8em;
+    font-size: 0.82em;
     font-weight: 600;
-    font-family: var(--font-mono, ui-monospace), monospace;
+    font-family: inherit;
+    font-variant-numeric: tabular-nums;
     cursor: pointer;
     white-space: nowrap;
     transition: all 0.14s ease;
   }
-  .quota-pill:hover { border-color: var(--accent); color: var(--accent); }
+  .quota-pill:hover { border-color: var(--cta); color: var(--cta); }
   .quota-pill.ok { background: var(--green-bg); color: var(--green-ink); border-color: color-mix(in srgb, var(--green-ink) 25%, transparent); }
   .quota-pill.warn { background: var(--amber-bg); color: var(--amber-ink); border-color: color-mix(in srgb, var(--amber-ink) 28%, transparent); }
   .quota-pill.low { background: var(--red-bg); color: var(--red-ink); border-color: color-mix(in srgb, var(--red-ink) 32%, transparent); }
@@ -122,6 +123,7 @@
     padding: 3px 9px;
     font-size: 0.88em;
     font-weight: 600;
+    font-family: inherit;
     cursor: pointer;
   }
   .icon-btn:hover { color: var(--ink); border-color: var(--sel-border); }
@@ -1993,6 +1995,10 @@
   let quotaLiveFailed = false;
   let quotaFailedSampledAt = null;
 
+  function formatQuotaLabel(label) {
+    return label === "7d" ? "周额度" : (label + "额度");
+  }
+
   function renderQuotaPill(quota, liveFailed) {
     const pill = document.getElementById("quotaPill");
     if (!pill) return;
@@ -2007,7 +2013,7 @@
       }
       return;
     }
-    const parts = quota.windows.map(function(w) { return w.label + "额度 " + w.remaining_percent + "%"; });
+    const parts = quota.windows.map(function(w) { return formatQuotaLabel(w.label) + " " + w.remaining_percent + "%"; });
     const minRem = quota.windows.reduce(function(m, w) { return Math.min(m, w.remaining_percent); }, 100);
     const sampledStr = quota.sampled_at ? formatResetAt(quota.sampled_at) : "";
     const ageNote = quota.source === "live"
@@ -2015,7 +2021,7 @@
       : (sampledStr ? ("历史记录 " + sampledStr) : "历史记录（时间未知）");
     const tips = quota.windows.map(function(w) {
       const r = formatResetAt(w.resets_at);
-      return w.label + "额度剩余 " + w.remaining_percent + "%" + (r ? ("（重置 " + r + "）") : "");
+      return formatQuotaLabel(w.label) + "剩余 " + w.remaining_percent + "%" + (r ? ("（重置 " + r + "）") : "");
     });
     const stalePrefix = liveFailed ? "刷新失败 · " : "";
     pill.textContent = (liveFailed ? "旧 · " : "") + parts.join(" · ");

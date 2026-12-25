@@ -68,8 +68,11 @@ echo "    Target directory: $DEST_PLUGIN_DIR"
 
 DEST_PARENT="$(dirname "$DEST_PLUGIN_DIR")"
 mkdir -p "$DEST_PARENT"
-STAGE_DIR="${DEST_PARENT}/.codex-collaborator.stage.$$"
-BACKUP_DIR="${DEST_PARENT}/.codex-collaborator.bak.$$"
+# Keep staging/backup directories outside plugins/ (same filesystem) so Antigravity's
+# live plugin watcher never registers a temporary stage directory as codex-collaborator.
+STAGE_PARENT="$(dirname "$DEST_PARENT")"
+STAGE_DIR="${STAGE_PARENT}/.codex-collaborator.stage.$$"
+BACKUP_DIR="${STAGE_PARENT}/.codex-collaborator.bak.$$"
 PRESERVE_BACKUP="0"
 rm -rf "$STAGE_DIR" "$BACKUP_DIR"
 cleanup_install_dirs() {

@@ -22,16 +22,89 @@ function readHtml() {
   return fs.readFileSync(HTML_PATH, "utf8");
 }
 
-function execAsync(cmd, args, timeoutMs = 2500) {
+function isWindowsBatchFile(filePath) {
+  return process.platform === "win32" && /\.(cmd|bat)$/i.test(String(filePath || "").trim());
+}
+
+function resolveNativeCodexFromShim(cmdPath) {
+  if (!isWindowsBatchFile(cmdPath)) return null;
+  try {
+    const st = fs.statSync(cmdPath);
+    if (!st.isFile() || st.size > 16384) return null;
+    const raw = fs.readFileSync(cmdPath, "utf8");
+    const m = raw.match(/(?:%dp0%|%~dp0)[\\/]+([^"'\r\n]+?[\\/]codex\.js)/i);
+    if (!m) return null;
+    const jsPath = path.resolve(path.dirname(cmdPath), m[1]);
+    if (!fs.existsSync(jsPath)) return null;
+    const pkgRoot = fs.realpathSync(path.dirname(path.dirname(jsPath)));
+    const target = process.arch === "arm64"
+      ? { pkg: "codex-win32-arm64", triple: "aarch64-pc-windows-msvc" }
+      : (process.arch === "x64" ? { pkg: "codex-win32-x64", triple: "x86_64-pc-windows-msvc" } : null);
+    if (!target) return null;
+    const candidates = [
+      path.join(pkgRoot, "node_modules", "@openai", target.pkg, "vendor", target.triple, "bin", "codex.exe"),
+      path.join(path.dirname(pkgRoot), target.pkg, "vendor", target.triple, "bin", "codex.exe"),
+      path.join(pkgRoot, "vendor", target.triple, "bin", "codex.exe"),
+    ];
+    for (const exe of candidates) {
+      if (fs.existsSync(exe) && fs.statSync(exe).isFile()) return exe;
+    }
+  } catch {}
+  return null;
+}
+
+function quoteWindowsCmdArg(arg, forceQuote = false) {
+  const s = String(arg || "").replace(/[\r\n]/g, "");
+  if (!forceQuote && s.length > 0 && !/[\s"&()^|<>!%]/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function buildCodexSpawnSpec(cmd, args = []) {
+  const rawCmd = String(cmd || "").trim();
+  if (!isWindowsBatchFile(rawCmd)) {
+    return { file: rawCmd, args, options: {}, viaShell: false, missing: false };
+  }
+  const hasPathSep = /[\\/]/.test(rawCmd) || path.isAbsolute(rawCmd);
+  if (hasPathSep && !fs.existsSync(rawCmd)) {
+    return { file: rawCmd, args, options: {}, viaShell: false, missing: true };
+  }
+  const nativeExe = resolveNativeCodexFromShim(rawCmd);
+  if (nativeExe) {
+    return { file: nativeExe, args, options: {}, viaShell: false, missing: false };
+  }
+  const parts = [quoteWindowsCmdArg(rawCmd, true), ...args.map((a) => quoteWindowsCmdArg(a, false))];
+  return {
+    file: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${parts.join(" ")}"`],
+    options: { windowsVerbatimArguments: true },
+    viaShell: true,
+    missing: false,
+  };
+}
+
+function execAsync(cmd, args, timeoutMs = 5000) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd: os.homedir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
-      resolve({
-        ok: !err,
-        code: err?.code,
-        stdout: (stdout || "").toString().trim(),
-        stderr: (stderr || "").toString().trim(),
+    const spec = buildCodexSpawnSpec(cmd, args);
+    if (spec.missing) {
+      return resolve({ ok: false, code: "ENOENT", stdout: "", stderr: "" });
+    }
+    try {
+      execFile(spec.file, spec.args, { cwd: os.homedir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 256 * 1024, ...spec.options }, (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          code: err?.code,
+          stdout: (stdout || "").toString().trim(),
+          stderr: (stderr || "").toString().trim(),
+        });
       });
-    });
+    } catch (err) {
+      resolve({
+        ok: false,
+        code: err?.code,
+        stdout: "",
+        stderr: String(err?.message || err),
+      });
+    }
   });
 }
 
@@ -1190,9 +1263,10 @@ function resolveCodexBinary() {
   const sep = process.platform === "win32" ? ";" : ":";
   const exeNames = process.platform === "win32" ? ["codex.exe", "codex.cmd", "codex.bat", "codex"] : ["codex"];
   for (const dir of pathEnv.split(sep)) {
-    if (!dir) continue;
+    const cleanDir = process.platform === "win32" ? dir.trim().replace(/^"+|"+$/g, "") : dir;
+    if (!cleanDir) continue;
     for (const name of exeNames) {
-      const full = path.join(dir, name);
+      const full = path.join(cleanDir, name);
       try {
         if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
       } catch {}
@@ -1236,24 +1310,37 @@ function resolveCodexBinary() {
 
 function queryCodexQuotaLive(timeoutMs = 6000) {
   return new Promise((resolve) => {
+    const spec = buildCodexSpawnSpec(resolveCodexBinary(), ["app-server", "--listen", "stdio://"]);
+    if (spec.missing) return resolve(null);
     let settled = false;
+    let proc;
     const finish = (val) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { proc.kill("SIGTERM"); } catch {}
+      try { proc?.stdin?.end(); } catch {}
+      if (spec.viaShell && process.platform === "win32" && proc?.pid) {
+        try {
+          execFile("taskkill", ["/T", "/F", "/PID", String(proc.pid)], { windowsHide: true }, () => {});
+        } catch {
+          try { proc.kill("SIGTERM"); } catch {}
+        }
+      } else {
+        try { proc?.kill("SIGTERM"); } catch {}
+      }
       resolve(val);
     };
-    let proc;
     try {
-      proc = spawn(resolveCodexBinary(), ["app-server", "--listen", "stdio://"], {
+      proc = spawn(spec.file, spec.args, {
         cwd: os.homedir(),
         windowsHide: true,
         stdio: ["pipe", "pipe", "ignore"],
+        ...spec.options,
       });
     } catch {
       return resolve(null);
     }
+    proc.stdin?.on("error", () => {});
     const timer = setTimeout(() => finish(null), timeoutMs);
     let buf = "";
     const send = (obj) => {

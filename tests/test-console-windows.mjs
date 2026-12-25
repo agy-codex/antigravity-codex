@@ -26,8 +26,21 @@ execFileSync("python", ["-c", [
 // 在临时副本中直接调用控制台逻辑，不监听端口或读取用户会话。
 const src = fs.readFileSync(new URL("../plugin/sidecars/codex-console/server.mjs", import.meta.url), "utf8");
 const copy = path.join(tmp, "console.mjs");
-fs.writeFileSync(copy, src.replace(/\nstart\(\);\s*$/, "\nexport { readPickerOptions, readPickerSessions, checkCodexAuth, selectStateFromStore, buildPayload };"));
+fs.writeFileSync(copy, src.replace(/\nstart\(\);\s*$/, "\nexport { readPickerOptions, readPickerSessions, checkCodexAuth, queryCodexQuotaLive, buildCodexSpawnSpec, selectStateFromStore, buildPayload };"));
 const api = await import(pathToFileURL(copy));
+async function loadFreshApi(tag) {
+  return import(`${pathToFileURL(copy).href}?case=${encodeURIComponent(tag)}`);
+}
+async function waitAuth(mod) {
+  await mod.checkCodexAuth();
+  let result;
+  for (let i = 0; i < 150; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    result = await mod.checkCodexAuth();
+    if (result.checkedAt) break;
+  }
+  return result;
+}
 
 test("项目列表与历史面板保持中文标题", () => {
   assert.equal(api.readPickerOptions().projects.flatMap(p => p.sessions).find(s => s.id === "1")?.title, title);
@@ -40,16 +53,95 @@ test("按普通路径找到带 Windows 扩展前缀的会话，排除相邻目�
 
 test("找不到 CLI 时不能断言账号未登录", async () => {
   process.env.CODEX_BIN = path.join(tmp, "missing.exe");
-  await api.checkCodexAuth();
-  let result;
-  for (let i = 0; i < 50; i++) {
-    await new Promise(resolve => setTimeout(resolve, 20));
-    result = await api.checkCodexAuth();
-    if (result.checkedAt) break;
-  }
+  const result = await waitAuth(api);
   assert.ok(result.checkedAt);
   assert.equal(result.loggedIn, null);
   assert.match(result.text, /找不到|未找到/);
+});
+
+test("Windows .cmd 入口可正常检查已登录、未登录、缺失路径与实时额度", async () => {
+  const prevBin = process.env.CODEX_BIN;
+  const cmdDir = path.join(tmp, "npm bin (1)");
+  fs.mkdirSync(cmdDir, { recursive: true });
+  const okCmd = path.join(cmdDir, "codex.cmd");
+  const rpcScript = path.join(cmdDir, "mock-app-server.mjs");
+  fs.writeFileSync(rpcScript, [
+    'import readline from "node:readline";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));',
+    '  else if (msg.id === 2) console.log(JSON.stringify({ id: 2, result: { rateLimits: { primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 9999999999 } }, planType: "plus" } }));',
+    '});',
+  ].join("\n"));
+  fs.writeFileSync(okCmd, [
+    "@echo off",
+    'if "%~1"=="login" if "%~2"=="status" (',
+    "  echo Logged in using ChatGPT",
+    "  exit /b 0",
+    ")",
+    'if "%~1"=="app-server" (',
+    `  "${process.execPath}" "${rpcScript}"`,
+    "  exit /b %ERRORLEVEL%",
+    ")",
+    "exit /b 1",
+  ].join("\r\n"));
+
+  const notLoggedCmd = path.join(cmdDir, "codex-unauth.cmd");
+  fs.writeFileSync(notLoggedCmd, [
+    "@echo off",
+    "echo Not logged in 1>&2",
+    "exit /b 1",
+  ].join("\r\n"));
+
+  try {
+    process.env.CODEX_BIN = okCmd;
+    const modOk = await loadFreshApi("cmd-ok");
+    const okRes = await waitAuth(modOk);
+    assert.equal(okRes.loggedIn, true);
+    assert.equal(okRes.text, "已登录");
+
+    const quota = await modOk.queryCodexQuotaLive(4000);
+    assert.ok(quota);
+    assert.equal(quota.source, "live");
+    assert.equal(quota.windows[0]?.remaining_percent, 75);
+
+    process.env.CODEX_BIN = notLoggedCmd;
+    const modUnauth = await loadFreshApi("cmd-unauth");
+    const unauthRes = await waitAuth(modUnauth);
+    assert.equal(unauthRes.loggedIn, false);
+    assert.match(unauthRes.text, /codex login/);
+
+    process.env.CODEX_BIN = path.join(cmdDir, "missing.cmd");
+    const modMissing = await loadFreshApi("cmd-missing");
+    const missingRes = await waitAuth(modMissing);
+    assert.equal(missingRes.loggedIn, null);
+    assert.match(missingRes.text, /找不到|未找到/);
+  } finally {
+    if (prevBin === undefined) delete process.env.CODEX_BIN;
+    else process.env.CODEX_BIN = prevBin;
+  }
+});
+
+test("npm codex.cmd 包装脚本优先穿透到原生 codex.exe", () => {
+  const npmDir = path.join(tmp, "npm-shim");
+  const pkgDir = path.join(npmDir, "node_modules", "@openai", "codex");
+  const target = process.arch === "arm64"
+    ? { pkg: "codex-win32-arm64", triple: "aarch64-pc-windows-msvc" }
+    : { pkg: "codex-win32-x64", triple: "x86_64-pc-windows-msvc" };
+  const fakeExe = path.join(pkgDir, "node_modules", "@openai", target.pkg, "vendor", target.triple, "bin", "codex.exe");
+  fs.mkdirSync(path.join(pkgDir, "bin"), { recursive: true });
+  fs.mkdirSync(path.dirname(fakeExe), { recursive: true });
+  fs.writeFileSync(path.join(pkgDir, "bin", "codex.js"), "");
+  fs.writeFileSync(fakeExe, "");
+  const shim = path.join(npmDir, "codex.cmd");
+  fs.writeFileSync(shim, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+
+  const spec = api.buildCodexSpawnSpec(shim, ["login", "status"]);
+  assert.equal(spec.viaShell, false);
+  assert.equal(spec.missing, false);
+  assert.equal(fs.realpathSync(spec.file), fs.realpathSync(fakeExe));
+  assert.deepEqual(spec.args, ["login", "status"]);
 });
 
 test("同绑定优先显示最新启动的线程，旧运行晚结束也不覆盖标题", () => {

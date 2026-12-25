@@ -54,8 +54,12 @@ Write-Output "    Target directory: $destPluginDir"
 
 $destParent = Split-Path -Parent $destPluginDir
 New-Item -ItemType Directory -Path $destParent -Force | Out-Null
-$stageDir = Join-Path $destParent ".codex-collaborator.stage.$PID"
-$backupDir = Join-Path $destParent ".codex-collaborator.bak.$PID"
+# Keep staging/backup directories OUTSIDE plugins/ (same volume, parent .gemini/config)
+# so Antigravity's live plugin watcher never registers the temp stage dir as codex-collaborator.
+$stageParent = Split-Path -Parent $destParent
+if (-not $stageParent) { $stageParent = $destParent }
+$stageDir = Join-Path $stageParent ".codex-collaborator.stage.$PID"
+$backupDir = Join-Path $stageParent ".codex-collaborator.bak.$PID"
 $preserveBackup = $false
 if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
 if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force }
@@ -124,24 +128,88 @@ try {
     [System.IO.File]::WriteAllText($rulesFile, $rulesContent, [System.Text.UTF8Encoding]::new($false))
   }
 
-  # Replace target directory cleanly so stale files from other versions never remain
+  # Helper: stop stale codex-console sidecar processes pointing at this install dir
+  function Stop-StaleSidecar([string]$PluginDir) {
+    $stopped = $false
+    try {
+      $sidecarNeedle = Join-Path $PluginDir "sidecars\codex-console\server.mjs"
+      Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($sidecarNeedle) } |
+        ForEach-Object {
+          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+          $stopped = $true
+        }
+    } catch {}
+    if ($stopped) { Start-Sleep -Milliseconds 200 }
+  }
+
+  Stop-StaleSidecar $destPluginDir
+
+  # Replace target directory cleanly. Use .NET Directory.Move (strictly atomic, never partial-moves)
+  # and fall back to in-place mirror sync if Antigravity holds an open directory handle.
+  $swappedAtomically = $false
   if (Test-Path -LiteralPath $destPluginDir) {
-    Move-Item -LiteralPath $destPluginDir -Destination $backupDir -Force
-  }
-  try {
-    Move-Item -LiteralPath $stageDir -Destination $destPluginDir -Force
-  } catch {
-    if (Test-Path -LiteralPath $backupDir) {
+    try {
+      [System.IO.Directory]::Move($destPluginDir, $backupDir)
       try {
-        Move-Item -LiteralPath $backupDir -Destination $destPluginDir -Force
+        [System.IO.Directory]::Move($stageDir, $destPluginDir)
+        $swappedAtomically = $true
       } catch {
-        $preserveBackup = $true
-        Write-Error "Failed to restore previous installation. Backup preserved at: $backupDir"
+        if (Test-Path -LiteralPath $backupDir) {
+          try {
+            [System.IO.Directory]::Move($backupDir, $destPluginDir)
+          } catch {
+            $preserveBackup = $true
+            Write-Error "Failed to restore previous installation. Backup preserved at: $backupDir"
+          }
+        }
+        throw
       }
+    } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+      if (Test-Path -LiteralPath $backupDir) { throw }
+      Write-Output "    Directory handle held by host process; updating files in place..."
+      $stagePrefix = $stageDir.TrimEnd('\', '/') + '\'
+      $stageRelFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+      foreach ($dir in (Get-ChildItem -LiteralPath $stageDir -Directory -Recurse -Force)) {
+        $rel = $dir.FullName.Substring($stagePrefix.Length)
+        $dstSub = Join-Path $destPluginDir $rel
+        if (-not (Test-Path -LiteralPath $dstSub)) {
+          New-Item -ItemType Directory -Path $dstSub -Force | Out-Null
+        }
+      }
+      $stageFiles = @(Get-ChildItem -LiteralPath $stageDir -File -Recurse -Force | Sort-Object {
+        if ($_.Name -eq "sidecar.json" -or $_.Name -eq "plugin.json") { 1 } else { 0 }
+      })
+      foreach ($f in $stageFiles) {
+        $rel = $f.FullName.Substring($stagePrefix.Length)
+        [void]$stageRelFiles.Add($rel)
+        $dstFile = Join-Path $destPluginDir $rel
+        $dstDir = Split-Path -Parent $dstFile
+        if (-not (Test-Path -LiteralPath $dstDir)) {
+          New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+        }
+        if ($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+          if (Test-Path -LiteralPath $dstFile) { Remove-Item -LiteralPath $dstFile -Force }
+          $target = if ($f.Target) { @($f.Target)[0] } else { $f.FullName }
+          New-Item -ItemType SymbolicLink -Path $dstFile -Target $target | Out-Null
+        } else {
+          Copy-Item -LiteralPath $f.FullName -Destination $dstFile -Force
+        }
+      }
+      $destPrefix = $destPluginDir.TrimEnd('\', '/') + '\'
+      foreach ($existing in (Get-ChildItem -LiteralPath $destPluginDir -File -Recurse -Force)) {
+        $rel = $existing.FullName.Substring($destPrefix.Length)
+        if (-not $stageRelFiles.Contains($rel)) {
+          Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction SilentlyContinue
+        }
+      }
+      $swappedAtomically = $true
     }
-    throw
+  } else {
+    [System.IO.Directory]::Move($stageDir, $destPluginDir)
+    $swappedAtomically = $true
   }
-  if (Test-Path -LiteralPath $backupDir) {
+  if ($swappedAtomically -and (Test-Path -LiteralPath $backupDir)) {
     Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
   }
 } finally {
